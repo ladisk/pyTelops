@@ -1972,3 +1972,91 @@ class TestStreamStallWarning:
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             cam._warn_if_stream_stalled(5.0)
+
+
+class TestNuc:
+    """Unit tests for Camera.nuc() busy-error polling (issue #45)."""
+
+    def test_generic_error_then_not_ready_then_ready(self):
+        cam = _make_fake_connected_camera()
+        cam._gvcp.read_reg.side_effect = [
+            GVCPError("Read register failed", 0x8FFF),
+            1,
+            0,
+        ]
+        with patch("pyTelops.camera.time.sleep") as mock_sleep:
+            cam.nuc(timeout=10.0)
+        assert cam._gvcp.read_reg.call_count == 3
+        assert mock_sleep.call_count == 2
+
+    def test_busy_then_ready(self):
+        cam = _make_fake_connected_camera()
+        cam._gvcp.read_reg.side_effect = [
+            GVCPError("Read register failed", 0x8007),
+            0,
+        ]
+        with patch("pyTelops.camera.time.sleep") as mock_sleep:
+            cam.nuc(timeout=10.0)
+        assert cam._gvcp.read_reg.call_count == 2
+        assert mock_sleep.call_count == 1
+
+    def test_persistent_generic_error_times_out_with_cause(self):
+        cam = _make_fake_connected_camera()
+        err = GVCPError("Read register failed", 0x8FFF)
+        cam._gvcp.read_reg.side_effect = err
+        now = [0.0]
+
+        def fake_sleep(dt):
+            now[0] += dt
+
+        with (
+            patch("pyTelops.camera.time.monotonic", side_effect=lambda: now[0]),
+            patch("pyTelops.camera.time.sleep", side_effect=fake_sleep),
+            pytest.raises(TimeoutError, match="NUC did not complete") as exc_info,
+        ):
+            cam.nuc(timeout=2.5)
+        assert exc_info.value.__cause__ is err
+        assert now[0] == 2.5
+
+    def test_early_busy_then_not_ready_times_out_without_stale_cause(self):
+        cam = _make_fake_connected_camera()
+        cam._gvcp.read_reg.side_effect = [
+            GVCPError("Read register failed", 0x8007),
+            1,
+            1,
+            1,
+        ]
+        now = [0.0]
+
+        def fake_sleep(dt):
+            now[0] += dt
+
+        with (
+            patch("pyTelops.camera.time.monotonic", side_effect=lambda: now[0]),
+            patch("pyTelops.camera.time.sleep", side_effect=fake_sleep),
+            pytest.raises(TimeoutError, match="NUC did not complete") as exc_info,
+        ):
+            cam.nuc(timeout=2.0)
+        assert exc_info.value.__cause__ is None
+
+    @pytest.mark.parametrize("status", [0, 0x8006])
+    def test_non_busy_gvcp_error_raises_immediately(self, status):
+        cam = _make_fake_connected_camera()
+        err = GVCPError("Read register failed", status)
+        cam._gvcp.read_reg.side_effect = err
+        with (
+            patch("pyTelops.camera.time.sleep") as mock_sleep,
+            pytest.raises(GVCPError) as exc_info,
+        ):
+            cam.nuc(timeout=10.0)
+        assert exc_info.value is err
+        assert cam._gvcp.read_reg.call_count == 1
+        mock_sleep.assert_not_called()
+
+    def test_zero_timeout_polls_at_least_once(self):
+        cam = _make_fake_connected_camera()
+        cam._gvcp.read_reg.return_value = 0
+        with patch("pyTelops.camera.time.sleep") as mock_sleep:
+            cam.nuc(timeout=0.0)
+        assert cam._gvcp.read_reg.call_count == 1
+        mock_sleep.assert_not_called()
