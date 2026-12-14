@@ -1972,3 +1972,161 @@ class TestStreamStallWarning:
         with warnings.catch_warnings():
             warnings.simplefilter("error")
             cam._warn_if_stream_stalled(5.0)
+
+
+class TestIntegrationTimeRangeWarning:
+    """integration_time_range and RT out-of-range warnings (issue #47)."""
+
+    def _cam(
+        self,
+        *,
+        cal_mode: int = reg.CalibrationMode.RT,
+        exposure: float = 50.0,
+        lo: float = 10.0,
+        hi: float = 200.0,
+        fps: float = 100.0,
+    ):
+        cam = _make_fake_connected_camera()
+        int_regs = {
+            reg.REG_DEVICE_NOT_READY: 0,
+            reg.REG_EXPOSURE_AUTO: reg.ExposureAuto.OFF,
+            reg.REG_CALIBRATION_MODE: int(cal_mode),
+            reg.REG_MEMORY_BUFFER_STATUS: int(reg.MemoryBufferStatus.IDLE),
+            reg.REG_MEMORY_BUFFER_PRE_MOI_SIZE: 0,
+            reg.REG_MEMORY_BUFFER_MOI_SOURCE: int(reg.MemoryBufferMOISource.SOFTWARE),
+            reg.REG_MEMORY_BUFFER_SEQ_SIZE: 100,
+            reg.REG_MEMORY_BUFFER_SEQ_RECORDED_SIZE: 100,
+            reg.REG_MEMORY_BUFFER_SEQ_COUNT: 10**6,
+        }
+        float_regs = {
+            reg.REG_EXPOSURE_TIME: exposure,
+            reg.REG_EXPOSURE_TIME_MIN: lo,
+            reg.REG_EXPOSURE_TIME_MAX: hi,
+            reg.REG_ACQUISITION_FRAME_RATE: fps,
+            reg.REG_FRAME_RATE_MAX: fps,
+        }
+
+        def read_reg(addr):
+            return int_regs.get(addr, 0)
+
+        def write_reg(addr, val):
+            int_regs[addr] = val
+
+        def read_float(addr):
+            return float_regs[addr]
+
+        def write_float(addr, val):
+            float_regs[addr] = val
+
+        cam._gvcp.read_reg.side_effect = read_reg
+        cam._gvcp.write_reg.side_effect = write_reg
+        cam._gvcp.read_float.side_effect = read_float
+        cam._gvcp.write_float.side_effect = write_float
+        return cam
+
+    def test_range_returns_bounds_when_valid(self):
+        cam = self._cam(lo=12.5, hi=500.0)
+        assert cam.integration_time_range == (12.5, 500.0)
+
+    def test_range_raises_when_disconnected(self):
+        cam = Camera()
+        with pytest.raises(RuntimeError, match="not connected"):
+            _ = cam.integration_time_range
+
+    def test_range_returns_none_on_gvcp_error(self):
+        cam = self._cam()
+        cam._gvcp.read_float.side_effect = GVCPError("unsupported", 2)
+        assert cam.integration_time_range is None
+
+    @pytest.mark.parametrize(
+        "lo, hi",
+        [
+            (0.0, 100.0),
+            (-5.0, 100.0),
+            (10.0, 0.0),
+            (10.0, -1.0),
+            (float("nan"), 100.0),
+            (10.0, float("nan")),
+            (float("inf"), 100.0),
+            (10.0, float("inf")),
+            (float("-inf"), 100.0),
+            (200.0, 100.0),  # inverted
+            (True, 100.0),
+            (10.0, False),
+        ],
+    )
+    def test_range_returns_none_on_invalid_bounds(self, lo, hi):
+        cam = self._cam(lo=lo, hi=hi)
+        assert cam.integration_time_range is None
+
+    def test_range_returns_none_on_magicmock_read_float(self):
+        cam = _make_fake_connected_camera()
+        assert cam.integration_time_range is None
+
+    @pytest.mark.parametrize("us", [5.0, 250.0])
+    def test_setter_warns_out_of_range_in_rt_mode(self, us):
+        cam = self._cam(cal_mode=reg.CalibrationMode.RT, lo=10.0, hi=200.0)
+        with pytest.warns(UserWarning, match="saturate") as rec:
+            cam.integration_time = us
+        assert len(rec) == 1
+        msg = str(rec[0].message)
+        assert f"{us:g} us" in msg
+        assert "(10, 200) us" in msg
+
+    @pytest.mark.parametrize("us", [10.0, 50.0, 200.0])
+    def test_setter_silent_inside_range_in_rt_mode(self, us):
+        cam = self._cam(cal_mode=reg.CalibrationMode.RT, lo=10.0, hi=200.0)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            cam.integration_time = us
+
+    @pytest.mark.parametrize("mode", [reg.CalibrationMode.RAW, reg.CalibrationMode.NUC])
+    def test_setter_silent_in_non_rt_modes(self, mode):
+        cam = self._cam(cal_mode=mode, lo=10.0, hi=200.0)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            cam.integration_time = 500.0
+
+    def test_calibration_mode_setter_warns_when_switching_to_rt_out_of_range(self):
+        cam = self._cam(cal_mode=reg.CalibrationMode.NUC, exposure=500.0, lo=10.0, hi=200.0)
+        with pytest.warns(UserWarning, match="saturate") as rec:
+            cam.calibration_mode = "RT"
+        assert len(rec) == 1
+        assert "500 us" in str(rec[0].message)
+
+    def test_calibration_mode_setter_silent_when_switching_to_rt_in_range(self):
+        cam = self._cam(cal_mode=reg.CalibrationMode.NUC, exposure=50.0, lo=10.0, hi=200.0)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            cam.calibration_mode = "RT"
+
+    def test_calibration_mode_setter_silent_when_switching_to_nuc_out_of_range(self):
+        cam = self._cam(cal_mode=reg.CalibrationMode.RT, exposure=500.0, lo=10.0, hi=200.0)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            cam.calibration_mode = "NUC"
+
+    def test_acquisition_start_warns_once_in_rt_mode(self):
+        cam = self._cam(cal_mode=reg.CalibrationMode.RT, exposure=500.0, lo=10.0, hi=200.0)
+        with pytest.warns(UserWarning, match="saturate") as rec:
+            cam.acquisition_start()
+        assert len(rec) == 1
+
+    def test_buffer_arm_warns_once_in_rt_mode(self):
+        cam = self._cam(cal_mode=reg.CalibrationMode.RT, exposure=500.0, lo=10.0, hi=200.0)
+        with pytest.warns(UserWarning, match="saturate") as rec:
+            cam.buffer_arm(wait_ready=False)
+        assert len(rec) == 1
+
+    def test_buffer_record_warns_once_in_rt_mode(self):
+        cam = self._cam(cal_mode=reg.CalibrationMode.RT, exposure=500.0, lo=10.0, hi=200.0)
+        cam._buffer_n_sequences = 2
+        clk = _FakeClock()
+        with (
+            patch("pyTelops.camera.time.monotonic", clk.monotonic),
+            patch("pyTelops.camera.time.sleep", side_effect=clk.sleep),
+            patch.object(Camera, "_buffer_wait_sequence"),
+            pytest.warns(UserWarning, match="saturate") as rec,
+        ):
+            cam.buffer_record(verbose=False)
+        assert len(rec) == 1

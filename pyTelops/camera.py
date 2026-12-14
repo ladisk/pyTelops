@@ -59,6 +59,7 @@ import atexit
 import datetime
 import ipaddress
 import logging
+import math
 import os
 import re
 import socket
@@ -1041,6 +1042,46 @@ class Camera:
                 stacklevel=3,
             )
 
+    def _warn_if_integration_time_out_of_range(
+        self,
+        exposure_us: float | None = None,
+        *,
+        stacklevel: int = 3,
+    ) -> None:
+        """Warn if the integration time is outside the valid range in RT mode."""
+        mode = None
+        with suppress(GVCPError):
+            mode = self._gvcp.read_reg(reg.REG_CALIBRATION_MODE)
+        if mode != reg.CalibrationMode.RT:
+            return
+
+        bounds = self.integration_time_range
+        if bounds is None:
+            return
+
+        if exposure_us is None:
+            try:
+                exposure_us = self._gvcp.read_float(reg.REG_EXPOSURE_TIME)
+            except GVCPError:
+                return
+        if (
+            isinstance(exposure_us, bool)
+            or not isinstance(exposure_us, (int, float))
+            or not math.isfinite(exposure_us)
+        ):
+            return
+
+        lo, hi = bounds
+        exp = float(exposure_us)
+        if exp < lo or exp > hi:
+            warnings.warn(
+                f"Integration time {exp:g} us is outside the valid range "
+                f"({lo:g}, {hi:g}) us for the active calibration. "
+                f"RT temperature output may saturate silently outside this range.",
+                UserWarning,
+                stacklevel=stacklevel,
+            )
+
     def _validate_resolution(self, w: int, h: int) -> tuple[int, int]:
         """Validate resolution in usable pixels.
 
@@ -1158,9 +1199,50 @@ class Camera:
         fps_before = self._gvcp.read_float(reg.REG_ACQUISITION_FRAME_RATE)
         self._gvcp.write_float(reg.REG_EXPOSURE_TIME, us)
         self._check_fps_clamped(fps_before)
+        self._warn_if_integration_time_out_of_range(us)
 
     #: Alias for :attr:`integration_time` (backward-compatible).
     exposure = integration_time
+
+    @property
+    def integration_time_range(self) -> tuple[float, float] | None:
+        """Valid integration time range ``(min_us, max_us)`` for the current settings.
+
+        Reads ``ExposureTimeMin`` (0xEAB8) and ``ExposureTimeMax`` (0xEABC)
+        from the camera in microseconds. In ``"RT"`` calibration mode, setting
+        :attr:`integration_time` outside this range can cause output frames to
+        saturate silently.
+
+        Returns
+        -------
+        tuple of (float, float) or None
+            ``(min_us, max_us)`` in microseconds, or ``None`` if the camera
+            does not expose valid bounds (for example on a GVCP read error or
+            non-positive, non-finite, or inverted values).
+
+        Raises
+        ------
+        RuntimeError
+            If the camera is not connected.
+        """
+        self._check_connected()
+        try:
+            lo = self._gvcp.read_float(reg.REG_EXPOSURE_TIME_MIN)
+            hi = self._gvcp.read_float(reg.REG_EXPOSURE_TIME_MAX)
+        except GVCPError:
+            return None
+        if (
+            isinstance(lo, bool)
+            or isinstance(hi, bool)
+            or not isinstance(lo, (int, float))
+            or not isinstance(hi, (int, float))
+            or not (math.isfinite(lo) and math.isfinite(hi))
+        ):
+            return None
+        lo_f, hi_f = float(lo), float(hi)
+        if not (0.0 < lo_f <= hi_f):
+            return None
+        return (lo_f, hi_f)
 
     @property
     def integration_time_auto(self) -> reg.ExposureAuto:
@@ -1330,9 +1412,10 @@ class Camera:
             If *mode* is not a recognised string.
         """
         self._check_connected()
-        self._gvcp.write_reg(
-            reg.REG_CALIBRATION_MODE, int(_resolve_enum(mode, reg.CalibrationMode))
-        )
+        resolved = _resolve_enum(mode, reg.CalibrationMode)
+        self._gvcp.write_reg(reg.REG_CALIBRATION_MODE, int(resolved))
+        if resolved == reg.CalibrationMode.RT:
+            self._warn_if_integration_time_out_of_range()
 
     @property
     def resolution(self) -> tuple[int, int]:
@@ -2154,6 +2237,7 @@ class Camera:
             return
         if not self._streaming:
             self.start_stream()
+        self._warn_if_integration_time_out_of_range()
         self._gvcp.write_reg(reg.REG_ACQUISITION_START, 1)
         self._acquiring = True
 
@@ -4057,6 +4141,7 @@ class Camera:
                         print(f"Arming (seq {seq_idx + 1}/{n_seq})...", end=" ", flush=True)
 
                     self._stop_if_recording()
+                    self._warn_if_integration_time_out_of_range()
                     self._gvcp.write_reg(reg.REG_ACQUISITION_ARM, 1)
                     self._gvcp.write_reg(reg.REG_ACQUISITION_START, 1)
                     # The ring keeps nothing for BUFFER_RING_WARMUP_S after
@@ -4352,6 +4437,7 @@ class Camera:
         """
         self._check_connected()
         self._stop_if_recording()
+        self._warn_if_integration_time_out_of_range()
         pre_moi = self._configured_pre_moi()
         fps = self._current_frame_rate()
         self._gvcp.write_reg(reg.REG_ACQUISITION_ARM, 1)

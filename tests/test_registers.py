@@ -13,6 +13,8 @@ class TestRegisterAddresses:
 
     def test_exposure_registers(self):
         assert reg.REG_EXPOSURE_TIME == 0xE808
+        assert reg.REG_EXPOSURE_TIME_MIN == 0xEAB8
+        assert reg.REG_EXPOSURE_TIME_MAX == 0xEABC
         assert reg.REG_EXPOSURE_AUTO == 0xE82C
 
     def test_buffer_download_mode_before_frame_id(self):

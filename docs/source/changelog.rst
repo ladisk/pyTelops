@@ -7,6 +7,13 @@ Version 0.3.2
 - **Added:** focus assist in the live viewer (``pytelops live``,
   ``cam.live_view()``): a sharpness score for the full frame or a focus box,
   focus peaking, and a zoom loupe around the cursor.
+- **Added:** ``Camera.integration_time_range`` returns the camera's valid
+  ``(min_us, max_us)`` exposure bounds (``REG_EXPOSURE_TIME_MIN``,
+  ``REG_EXPOSURE_TIME_MAX``). Setting ``integration_time``, switching
+  ``calibration_mode`` to ``"RT"``, or starting acquisition
+  (``acquisition_start()``, ``buffer_arm()``, ``buffer_record()``) now emits a
+  ``UserWarning`` when the integration time is outside that range in ``"RT"``
+  mode, where output frames can saturate silently (issue #47).
 
 Version 0.3.1
 -------------

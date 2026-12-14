@@ -28,6 +28,8 @@ REG_ACQUISITION_ARM = 0xE800  # Command
 # ============================================================
 REG_EXPOSURE_MODE = 0xE804
 REG_EXPOSURE_TIME = 0xE808  # Float, microseconds
+REG_EXPOSURE_TIME_MIN = 0xEAB8  # Float, microseconds (RO)
+REG_EXPOSURE_TIME_MAX = 0xEABC  # Float, microseconds (RO)
 REG_EXPOSURE_AUTO = 0xE82C  # ExposureAuto: 0=Off, 1=Once, 2=Continuous
 REG_ACQUISITION_FRAME_RATE = 0xE810  # Float, Hz
 REG_EXPOSURE_TIME_1 = 0xE84C  # EHDRI exposure 1
@@ -432,6 +434,8 @@ REGISTER_INFO = {
     REG_ACQUISITION_ARM: ("AcquisitionArm", "cmd", "WO"),
     REG_EXPOSURE_MODE: ("ExposureMode", "enum", "RW"),
     REG_EXPOSURE_TIME: ("ExposureTime", "float", "RW"),
+    REG_EXPOSURE_TIME_MIN: ("ExposureTimeMin", "float", "RO"),
+    REG_EXPOSURE_TIME_MAX: ("ExposureTimeMax", "float", "RO"),
     REG_ACQUISITION_FRAME_RATE: ("AcquisitionFrameRate", "float", "RW"),
     REG_CALIBRATION_MODE: ("CalibrationMode", "enum", "RW"),
     REG_INTEGRATION_MODE: ("IntegrationMode", "enum", "RW"),
