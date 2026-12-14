@@ -7,6 +7,11 @@ Version 0.3.2
 - **Added:** focus assist in the live viewer (``pytelops live``,
   ``cam.live_view()``): a sharpness score for the full frame or a focus box,
   focus peaking, and a zoom loupe around the cursor.
+- **Fixed:** ``connect()``, ``wait_until_ready()``, and readiness checks now
+  wait through transient ``GENERIC_ERROR`` and ``BUSY`` responses and
+  calibration-loading TDC flags (``TDC_WAITING_FOR_CAL_INIT``,
+  ``TDC_WAITING_FOR_CAL_DATA``) instead of returning early while the camera is
+  still loading a calibration after startup (issue #46).
 
 Version 0.3.1
 -------------

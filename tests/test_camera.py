@@ -1007,6 +1007,311 @@ class TestWaitUntilReady:
             cam.wait_until_ready(timeout=10, cooling_timeout=600, verbose=False)
         assert clk.t < 600
 
+    def test_survives_generic_error_and_busy_after_cal_loading_seen(self):
+        # Issue #46: during calibration load, camera shows CAL_INIT | CAL_DATA
+        # then returns GENERIC_ERROR / BUSY for > short timeout before ready.
+        cam = _make_fake_connected_camera()
+        polls = {"n": 0}
+
+        def rd(addr):
+            if addr == reg.REG_DEVICE_NOT_READY:
+                polls["n"] += 1
+                if polls["n"] == 1:
+                    return 1
+                if polls["n"] <= 5:
+                    raise GVCPError("generic", 0x8FFF)
+                if polls["n"] <= 8:
+                    raise GVCPError("busy", 0x8007)
+                return 0
+            if addr == reg.REG_TDC_STATUS:
+                if polls["n"] == 1:
+                    return reg.TDC_WAITING_FOR_CAL_INIT | reg.TDC_WAITING_FOR_CAL_DATA
+                if polls["n"] <= 8:
+                    raise GVCPError("generic", 0x8FFF)
+                return 0
+            return 0
+
+        cam._gvcp.read_reg.side_effect = rd
+        clk = _FakeClock()
+        with (
+            patch("pyTelops.camera.time.monotonic", clk.monotonic),
+            patch("pyTelops.camera.time.sleep", clk.sleep),
+        ):
+            cam.wait_until_ready(timeout=10, cooling_timeout=600, verbose=False)
+        assert polls["n"] == 9
+        assert clk.t > 10  # waited past short timeout because CAL flags set progressing_seen
+
+    @pytest.mark.parametrize(
+        "cal_flag",
+        [reg.TDC_WAITING_FOR_CAL_INIT, reg.TDC_WAITING_FOR_CAL_DATA],
+    )
+    def test_waits_when_not_ready_is_zero_but_cal_flag_set(self, cal_flag):
+        # REG_DEVICE_NOT_READY == 0 while CAL_INIT or CAL_DATA is still set -> keep waiting.
+        cam = _make_fake_connected_camera()
+        polls = {"n": 0}
+
+        def rd(addr):
+            if addr == reg.REG_DEVICE_NOT_READY:
+                polls["n"] += 1
+                return 0
+            if addr == reg.REG_TDC_STATUS:
+                return cal_flag if polls["n"] < 4 else 0
+            return 0
+
+        cam._gvcp.read_reg.side_effect = rd
+        clk = _FakeClock()
+        with (
+            patch("pyTelops.camera.time.monotonic", clk.monotonic),
+            patch("pyTelops.camera.time.sleep", clk.sleep),
+        ):
+            cam.wait_until_ready(timeout=10, cooling_timeout=600, verbose=False)
+        assert polls["n"] == 4
+        assert clk.t == pytest.approx(6.0)
+
+    def test_waits_when_not_ready_is_zero_but_tdc_status_returns_generic_error(self):
+        # REG_DEVICE_NOT_READY == 0 while REG_TDC_STATUS raises GENERIC_ERROR -> still busy.
+        cam = _make_fake_connected_camera()
+        polls = {"n": 0}
+
+        def rd(addr):
+            if addr == reg.REG_DEVICE_NOT_READY:
+                polls["n"] += 1
+                return 0
+            if addr == reg.REG_TDC_STATUS:
+                if polls["n"] < 3:
+                    raise GVCPError("generic", 0x8FFF)
+                return 0
+            return 0
+
+        cam._gvcp.read_reg.side_effect = rd
+        assert cam._needs_ready_wait() is True
+        polls["n"] = 0
+        clk = _FakeClock()
+        with (
+            patch("pyTelops.camera.time.monotonic", clk.monotonic),
+            patch("pyTelops.camera.time.sleep", clk.sleep),
+        ):
+            cam.wait_until_ready(timeout=10, cooling_timeout=600, verbose=False)
+        assert polls["n"] == 3
+        assert clk.t == pytest.approx(4.0)
+
+    def test_permanent_gvcp_error_raises_immediately(self):
+        cam = _make_fake_connected_camera()
+        cam._gvcp.read_reg.side_effect = GVCPError("access denied", 0x8006)
+        clk = _FakeClock()
+        with (
+            patch("pyTelops.camera.time.monotonic", clk.monotonic),
+            patch("pyTelops.camera.time.sleep", clk.sleep),
+            pytest.raises(GVCPError) as exc,
+        ):
+            cam.wait_until_ready(timeout=10, cooling_timeout=600, verbose=False)
+        assert exc.value.status == 0x8006
+        assert clk.t == 0.0
+
+    def test_udp_timeout_expires_on_short_budget(self):
+        cam = _make_fake_connected_camera()
+        cam._gvcp.read_reg.side_effect = GVCPError("timeout", 0)
+        clk = _FakeClock()
+        with (
+            patch("pyTelops.camera.time.monotonic", clk.monotonic),
+            patch("pyTelops.camera.time.sleep", clk.sleep),
+            pytest.raises(TimeoutError, match="not responding") as exc,
+        ):
+            cam.wait_until_ready(timeout=10, cooling_timeout=600, verbose=False)
+        assert exc.value.__cause__ is None
+        assert 10 <= clk.t < 600
+
+    def test_busy_timeout_chains_error_and_preserves_still_cooling(self):
+        cam = _make_fake_connected_camera()
+        polls = {"n": 0}
+        busy_err = GVCPError("generic", 0x8FFF)
+
+        def rd(addr):
+            if addr == reg.REG_DEVICE_NOT_READY:
+                polls["n"] += 1
+                if polls["n"] == 1:
+                    return 1
+                raise busy_err
+            if addr == reg.REG_TDC_STATUS:
+                if polls["n"] == 1:
+                    return reg.TDC_WAITING_FOR_CAL_INIT
+                raise busy_err
+            return 0
+
+        cam._gvcp.read_reg.side_effect = rd
+        clk = _FakeClock()
+        with (
+            patch("pyTelops.camera.time.monotonic", clk.monotonic),
+            patch("pyTelops.camera.time.sleep", clk.sleep),
+            pytest.raises(
+                TimeoutError,
+                match=r"camera busy \(loading calibration or correction\).*still cooling",
+            ) as exc,
+        ):
+            cam.wait_until_ready(timeout=10, cooling_timeout=20, verbose=False)
+        assert exc.value.__cause__ is busy_err
+
+    def test_verbose_prints_camera_busy_when_no_tdc_reasons(self, capsys):
+        cam = _make_fake_connected_camera()
+        polls = {"n": 0}
+
+        def rd(addr):
+            if addr == reg.REG_DEVICE_NOT_READY:
+                polls["n"] += 1
+                if polls["n"] == 1:
+                    raise GVCPError("busy", 0x8007)
+                return 0
+            if addr == reg.REG_TDC_STATUS:
+                if polls["n"] == 1:
+                    raise GVCPError("busy", 0x8007)
+                return 0
+            return 0
+
+        cam._gvcp.read_reg.side_effect = rd
+        clk = _FakeClock()
+        with (
+            patch("pyTelops.camera.time.monotonic", clk.monotonic),
+            patch("pyTelops.camera.time.sleep", clk.sleep),
+        ):
+            cam.wait_until_ready(timeout=10, cooling_timeout=600, verbose=True)
+        out = capsys.readouterr().out
+        assert "Waiting: Camera busy" in out
+        assert "Camera ready." in out
+
+
+class TestConnectAndCheckReadyCalibrationWait:
+    """connect() and _check_ready() wait through busy/calibration-load states (issue #46)."""
+
+    @patch("pyTelops.camera.GVSPReceiver")
+    @patch("pyTelops.camera.GVCPClient")
+    @patch("pyTelops.camera._find_local_ip_for", return_value="169.254.9.9")
+    @patch("pyTelops.camera.discover", return_value=[])
+    def test_connect_waits_through_generic_error_during_cal_load(
+        self, mock_disc, mock_find, mock_gvcp_cls, mock_gvsp_cls
+    ):
+        gvcp = mock_gvcp_cls.return_value
+        gvcp.control_lost = False
+        polls = {"n": 0}
+
+        def rd(addr):
+            if addr == reg.REG_DEVICE_NOT_READY:
+                polls["n"] += 1
+                if polls["n"] == 1:
+                    return 1  # triggers _needs_ready_wait -> wait_until_ready
+                if polls["n"] == 2:
+                    return 1  # first poll inside wait_until_ready sees CAL_INIT
+                if polls["n"] <= 5:
+                    raise GVCPError("generic", 0x8FFF)
+                return 0
+            if addr == reg.REG_TDC_STATUS:
+                if polls["n"] == 2:
+                    return reg.TDC_WAITING_FOR_CAL_INIT | reg.TDC_WAITING_FOR_CAL_DATA
+                if polls["n"] <= 5:
+                    raise GVCPError("generic", 0x8FFF)
+                return 0
+            return 0
+
+        gvcp.read_reg.side_effect = rd
+        clk = _FakeClock()
+        cam = Camera(ip="169.254.50.50")
+        with (
+            patch("pyTelops.camera.time.monotonic", clk.monotonic),
+            patch("pyTelops.camera.time.sleep", clk.sleep),
+        ):
+            try:
+                cam.connect(timeout=10, cooling_timeout=600)
+                assert polls["n"] == 6
+                assert clk.t == pytest.approx(8.0)
+            finally:
+                Camera._active_cameras.clear()
+
+    @pytest.mark.parametrize(
+        "mode",
+        ["generic_error", "busy", "cal_init"],
+    )
+    @patch("pyTelops.camera.GVSPReceiver")
+    @patch("pyTelops.camera.GVCPClient")
+    @patch("pyTelops.camera._find_local_ip_for", return_value="169.254.9.9")
+    @patch("pyTelops.camera.discover", return_value=[])
+    def test_connect_enters_wait_until_ready_on_initial_busy_or_cal_init(
+        self, mock_disc, mock_find, mock_gvcp_cls, mock_gvsp_cls, mode
+    ):
+        gvcp = mock_gvcp_cls.return_value
+        gvcp.control_lost = False
+
+        def rd(addr):
+            if addr == reg.REG_DEVICE_NOT_READY:
+                if mode == "generic_error":
+                    raise GVCPError("generic", 0x8FFF)
+                if mode == "busy":
+                    raise GVCPError("busy", 0x8007)
+                return 0
+            if addr == reg.REG_TDC_STATUS and mode == "cal_init":
+                return reg.TDC_WAITING_FOR_CAL_INIT
+            return 0
+
+        gvcp.read_reg.side_effect = rd
+        cam = Camera(ip="169.254.50.50")
+        with patch.object(Camera, "wait_until_ready") as wur:
+            try:
+                cam.connect(timeout=15, cooling_timeout=300)
+                wur.assert_called_once_with(timeout=15, cooling_timeout=300)
+            finally:
+                Camera._active_cameras.clear()
+
+    @patch("pyTelops.camera.GVSPReceiver")
+    @patch("pyTelops.camera.GVCPClient")
+    @patch("pyTelops.camera._find_local_ip_for", return_value="169.254.9.9")
+    @patch("pyTelops.camera.discover", return_value=[])
+    def test_connect_does_not_swallow_gvcp_error_from_wait_until_ready(
+        self, mock_disc, mock_find, mock_gvcp_cls, mock_gvsp_cls
+    ):
+        gvcp = mock_gvcp_cls.return_value
+        gvcp.control_lost = False
+        gvcp.read_reg.side_effect = [1, GVCPError("access denied", 0x8006)]
+        cam = Camera(ip="169.254.50.50")
+        try:
+            with pytest.raises(GVCPError) as exc:
+                cam.connect(timeout=10, cooling_timeout=600)
+            assert exc.value.status == 0x8006
+        finally:
+            Camera._active_cameras.clear()
+
+    @pytest.mark.parametrize(
+        "mode",
+        ["generic_error", "busy", "cal_init", "cal_data"],
+    )
+    def test_check_ready_enters_wait_on_busy_or_cal_loading(self, mode):
+        cam = _make_fake_connected_camera()
+
+        def rd(addr):
+            if addr == reg.REG_DEVICE_NOT_READY:
+                if mode == "generic_error":
+                    raise GVCPError("generic", 0x8FFF)
+                if mode == "busy":
+                    raise GVCPError("busy", 0x8007)
+                return 0
+            if addr == reg.REG_TDC_STATUS:
+                if mode == "cal_init":
+                    return reg.TDC_WAITING_FOR_CAL_INIT
+                if mode == "cal_data":
+                    return reg.TDC_WAITING_FOR_CAL_DATA
+            return 0
+
+        cam._gvcp.read_reg.side_effect = rd
+        with patch.object(cam, "wait_until_ready") as wur:
+            cam._check_ready()
+            wur.assert_called_once_with()
+
+    def test_check_ready_does_not_swallow_timeout_error(self):
+        cam = _make_fake_connected_camera()
+        cam._gvcp.read_reg.side_effect = GVCPError("busy", 0x8007)
+        with (
+            patch.object(cam, "wait_until_ready", side_effect=TimeoutError("still busy")),
+            pytest.raises(TimeoutError, match="still busy"),
+        ):
+            cam._check_ready()
+
 
 class TestDiagnosticsSentinel:
     """Unsupported temperature locations must map to None, not the raw ADC-floor

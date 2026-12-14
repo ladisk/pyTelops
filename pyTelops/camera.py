@@ -100,6 +100,15 @@ from .header import (  # noqa: E402
 # honour the documented "unsupported -> None" contract (issue #16).
 _TEMPERATURE_UNSUPPORTED_SENTINEL = -138.30128479003906
 
+# GVCP status codes the camera returns transiently while loading a calibration
+# or running an internal correction (issue #46).
+_GVCP_BUSY = 0x8007
+_GVCP_GENERIC_ERROR = 0x8FFF
+_GVCP_BUSY_STATUSES = frozenset({_GVCP_BUSY, _GVCP_GENERIC_ERROR})
+# TDC bits that indicate calibration loading is still in progress even if
+# REG_DEVICE_NOT_READY temporarily reads 0.
+_TDC_CAL_LOADING_MASK = reg.TDC_WAITING_FOR_CAL_INIT | reg.TDC_WAITING_FOR_CAL_DATA
+
 # --- Enum string resolution ---
 _ENUM_ALIASES = {
     reg.CalibrationMode: {
@@ -649,11 +658,12 @@ class Camera:
         reclaimed automatically when the camera's heartbeat timeout
         expires (typically within 15 s).
 
-        After the GVCP handshake the driver applies a set of sensible
-        defaults (bad-pixel replacement on, fixed frame-rate mode, test
-        image off) and, if the camera reports ``REG_DEVICE_NOT_READY``,
-        blocks in :meth:`wait_until_ready` until it is ready. Idempotent
-        when already connected.
+        After the GVCP handshake, if the camera reports
+        ``REG_DEVICE_NOT_READY``, is busy loading a calibration, or has
+        calibration-loading TDC flags set, the driver blocks in
+        :meth:`wait_until_ready` until it is ready, then applies a set of
+        sensible defaults (bad-pixel replacement on, fixed frame-rate mode,
+        test image off). Idempotent when already connected.
 
         Parameters
         ----------
@@ -677,7 +687,10 @@ class Camera:
         RuntimeError
             If no Telops camera is found on the network.
         GVCPError
-            If the GVCP handshake fails or a register write is rejected.
+            If the GVCP handshake fails or a register read/write fails with a
+            non-busy error.
+        TimeoutError
+            If the camera does not become ready within the readiness timeout.
 
         Examples
         --------
@@ -789,9 +802,8 @@ class Camera:
         Camera._active_cameras[self._camera_ip] = self
 
         # Auto-wait if camera is not ready (cooling down, initializing, etc.)
-        with suppress(GVCPError):
-            if self._gvcp.read_reg(reg.REG_DEVICE_NOT_READY):
-                self.wait_until_ready(timeout=timeout, cooling_timeout=cooling_timeout)
+        if self._needs_ready_wait():
+            self.wait_until_ready(timeout=timeout, cooling_timeout=cooling_timeout)
 
         # Apply sensible defaults (after camera is ready so writes succeed)
         with suppress(GVCPError):
@@ -803,21 +815,41 @@ class Camera:
         with suppress(GVCPError):
             self._gvcp.write_reg(reg.REG_TEST_IMAGE_SELECTOR, reg.TestImageSelector.OFF)
 
+    def _needs_ready_wait(self) -> bool:
+        """Return True if the camera is not ready, busy, or loading calibration."""
+        try:
+            if self._gvcp.read_reg(reg.REG_DEVICE_NOT_READY):
+                return True
+        except GVCPError as e:
+            return e.status in _GVCP_BUSY_STATUSES
+        try:
+            tdc = self._gvcp.read_reg(reg.REG_TDC_STATUS)
+        except GVCPError as e:
+            return e.status in _GVCP_BUSY_STATUSES
+        return bool(tdc & _TDC_CAL_LOADING_MASK)
+
     def wait_until_ready(
         self, timeout: float = 10.0, cooling_timeout: float = 600.0, verbose: bool = True
     ) -> None:
         """Block until the camera is ready, with two separate time budgets.
 
-        Polls ``REG_DEVICE_NOT_READY``. While the camera reports it is actively
-        cooling or initialising (its TDC status shows a "getting ready" reason),
-        it is waited out for up to *cooling_timeout* -- a from-ambient cooldown
-        legitimately takes several minutes. Otherwise -- the camera is not
-        responding, is wedged, or reports a non-recoverable state such as invalid
-        parameters -- only the short *timeout* is allowed, so a genuinely absent
-        or stuck camera fails fast instead of blocking for minutes. Once the
-        camera has shown any active-progress state the long budget applies for
-        the rest of the wait. Called automatically by :meth:`connect`,
-        :meth:`grab`, :meth:`acquire`, and :meth:`buffer_record`.
+        Polls ``REG_DEVICE_NOT_READY`` and ``REG_TDC_STATUS``. Transient
+        ``BUSY`` and ``GENERIC_ERROR`` replies (seen while the camera loads a
+        calibration or runs an internal correction) and UDP timeouts are
+        treated as not-ready; other :class:`~pyGigEVision.GVCPError` codes
+        raise immediately. Calibration-loading TDC flags also keep waiting
+        even if ``REG_DEVICE_NOT_READY`` already reads 0.
+
+        While the camera reports it is actively cooling or initialising (its
+        TDC status shows a "getting ready" reason), it is waited out for up to
+        *cooling_timeout* -- a from-ambient cooldown legitimately takes several
+        minutes. Otherwise -- the camera is not responding, is wedged, or
+        reports a non-recoverable state such as invalid parameters -- only the
+        short *timeout* is allowed, so a genuinely absent or stuck camera fails
+        fast instead of blocking for minutes. Once the camera has shown any
+        active-progress state the long budget applies for the rest of the wait.
+        Called automatically by :meth:`connect`, :meth:`grab`, :meth:`acquire`,
+        and :meth:`buffer_record`.
 
         Parameters
         ----------
@@ -834,6 +866,9 @@ class Camera:
         ------
         TimeoutError
             If the camera is still not ready after the applicable budget.
+        GVCPError
+            If reading ``REG_DEVICE_NOT_READY`` fails with a permanent GVCP
+            status code (for example ``ACCESS_DENIED``).
         RuntimeError
             If the camera is not connected.
         """
@@ -862,10 +897,31 @@ class Camera:
         start = time.monotonic()
         printed = False
         progressing_seen = False
+        last_busy_err: GVCPError | None = None
 
         while True:
-            not_ready = self._gvcp.read_reg(reg.REG_DEVICE_NOT_READY)
-            if not not_ready:
+            try:
+                not_ready = self._gvcp.read_reg(reg.REG_DEVICE_NOT_READY)
+                last_busy_err = None
+            except GVCPError as e:
+                if e.status in _GVCP_BUSY_STATUSES:
+                    not_ready = 1
+                    last_busy_err = e
+                elif e.status == 0:
+                    not_ready = 1
+                    last_busy_err = None
+                else:
+                    raise
+
+            try:
+                tdc = self._gvcp.read_reg(reg.REG_TDC_STATUS) & ~reg.TDC_ACQUISITION_STARTED
+            except GVCPError as e:
+                tdc = 0
+                if e.status in _GVCP_BUSY_STATUSES:
+                    not_ready = 1
+                    last_busy_err = e
+
+            if not not_ready and not (tdc & _TDC_CAL_LOADING_MASK):
                 if verbose and printed:
                     print(
                         f"\rCamera ready. ({time.monotonic() - start:.0f}s)          ",
@@ -873,10 +929,6 @@ class Camera:
                     )
                 return
 
-            try:
-                tdc = self._gvcp.read_reg(reg.REG_TDC_STATUS) & ~reg.TDC_ACQUISITION_STARTED
-            except GVCPError:
-                tdc = 0
             if tdc & progressing_mask:
                 progressing_seen = True
 
@@ -884,18 +936,34 @@ class Camera:
             budget = cooling_timeout if progressing_seen else timeout
             if elapsed > budget:
                 reasons = [desc for flag, desc in _tdc_reasons.items() if tdc & flag]
-                why = ", ".join(reasons) if reasons else "not responding"
+                if reasons:
+                    why = ", ".join(reasons)
+                    cause = None
+                elif last_busy_err is not None:
+                    why = "camera busy (loading calibration or correction)"
+                    cause = last_busy_err
+                else:
+                    why = "not responding"
+                    cause = None
                 hint = (
                     "still cooling -- raise cooling_timeout"
                     if progressing_seen
                     else "not making progress -- check power, cabling, and that no other "
                     "application holds control"
                 )
-                raise TimeoutError(f"Camera not ready after {elapsed:.0f}s ({why}); {hint}.")
+                msg = f"Camera not ready after {elapsed:.0f}s ({why}); {hint}."
+                if cause is not None:
+                    raise TimeoutError(msg) from cause
+                raise TimeoutError(msg)
 
             if verbose:
                 reasons = [desc for flag, desc in _tdc_reasons.items() if tdc & flag]
-                msg = ", ".join(reasons) if reasons else "Not ready"
+                if reasons:
+                    msg = ", ".join(reasons)
+                elif last_busy_err is not None:
+                    msg = "Camera busy"
+                else:
+                    msg = "Not ready"
                 if tdc & reg.TDC_WAITING_FOR_COOLER:
                     with suppress(Exception):
                         msg += f" ({self.sensor_temperature('sensor'):.1f} C)"
@@ -1019,12 +1087,8 @@ class Camera:
     def _check_ready(self):
         """If camera is not ready, auto-wait with a status line."""
         self._check_connected()
-        try:
-            not_ready = self._gvcp.read_reg(reg.REG_DEVICE_NOT_READY)
-            if not_ready:
-                self.wait_until_ready()
-        except GVCPError:
-            pass
+        if self._needs_ready_wait():
+            self.wait_until_ready()
 
     def _check_fps_clamped(self, fps_before: float):
         """Warn if a settings change caused the frame rate to be clamped."""
