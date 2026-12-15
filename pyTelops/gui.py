@@ -29,8 +29,11 @@ Features:
 
 from __future__ import annotations
 
+import contextlib
+import signal
+import threading
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -218,10 +221,8 @@ class LiveView:
         self._sharp_best = 0.0
         self._drag_from = None  # grab point inside the box while dragging
 
-        # Start continuous acquisition
-        self.cam.acquisition_start()
-
-        # Build GUI
+        # Build GUI before starting acquisition so headless init failures
+        # do not leave the camera acquiring.
         self.root = tk.Tk()
         self.root.title("pyTelops Live View")
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -310,8 +311,17 @@ class LiveView:
         self.fps_time = time.monotonic()
         self.fps = 0.0
         self.running = True
+        self._stop_requested = False
         self._last_frame_t = time.monotonic()
         self._stall_warned = False
+
+        try:
+            self.cam.acquisition_start()
+        except BaseException:
+            self.running = False
+            with contextlib.suppress(Exception):
+                self.root.destroy()
+            raise
 
         self.root.after(1, self.update)
 
@@ -443,6 +453,9 @@ class LiveView:
 
     def update(self) -> None:
         """Fetch the next frame, update the canvas, and schedule the next tick."""
+        if self._stop_requested:
+            self.on_close()
+            return
         if not self.running:
             return
 
@@ -564,7 +577,11 @@ class LiveView:
             else:
                 self.cursor_var.set("")
 
-        self.root.after(1, self.update)
+        if self._stop_requested:
+            self.on_close()
+            return
+        if self.running:
+            self.root.after(1, self.update)
 
     def _draw_colorbar(self, vmin: float, vmax: float):
         """Draw a vertical colorbar with temperature labels."""
@@ -603,11 +620,65 @@ class LiveView:
 
     def on_close(self) -> None:
         """Handle window close: stop acquisition, release stream, destroy the Tk root."""
+        if not self.running:
+            return
         self.running = False
-        self.cam.acquisition_stop()
-        self.cam.stop_stream()
-        self.root.destroy()
+        try:
+            with contextlib.suppress(Exception):
+                self.cam.acquisition_stop()
+        finally:
+            try:
+                with contextlib.suppress(Exception):
+                    self.cam.stop_stream()
+            finally:
+                with contextlib.suppress(Exception):
+                    self.root.destroy()
 
-    def run(self):
-        """Run the viewer (blocks until window is closed)."""
-        self.root.mainloop()
+    def _poll_stop(self) -> None:
+        """Check for a pending signal stop independently of the frame update loop."""
+        if not self.running:
+            return
+        if self._stop_requested:
+            self.on_close()
+            return
+        self.root.after(100, self._poll_stop)
+
+    def run(self) -> None:
+        """Run the viewer (blocks until the window is closed or interrupted)."""
+        previous_signals: dict[int, Any] = {}
+        prev_exc_handler = self.root.report_callback_exception
+        try:
+            if threading.current_thread() is threading.main_thread():
+
+                def _request_stop(signum: int, frame: object) -> None:
+                    self._stop_requested = True
+
+                signums = [signal.SIGINT, signal.SIGTERM]
+                sighup = getattr(signal, "SIGHUP", None)
+                if sighup is not None:
+                    signums.append(sighup)
+                for sig in signums:
+                    previous_signals[sig] = signal.signal(sig, _request_stop)
+
+            def _report_callback_exception(
+                exc: type[BaseException], val: BaseException, tb: object
+            ) -> None:
+                if isinstance(val, KeyboardInterrupt) or (
+                    isinstance(exc, type) and issubclass(exc, KeyboardInterrupt)
+                ):
+                    self._stop_requested = True
+                    self.on_close()
+                    return
+                prev_exc_handler(exc, val, tb)
+
+            self.root.report_callback_exception = _report_callback_exception
+            self.root.after(100, self._poll_stop)
+            self.root.mainloop()
+        finally:
+            self.root.report_callback_exception = prev_exc_handler
+            try:
+                if self.running:
+                    self.on_close()
+            finally:
+                for sig, handler in previous_signals.items():
+                    signal.signal(sig, handler)

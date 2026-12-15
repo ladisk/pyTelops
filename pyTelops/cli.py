@@ -83,16 +83,20 @@ def cmd_grab(args: argparse.Namespace) -> int:
 def cmd_live(args: argparse.Namespace) -> int:
     """Open the live thermal viewer window (requires the gui extra)."""
     import signal
+    import threading
 
     from .camera import Camera
 
     def _exit_on_signal(signum: int, frame: object) -> None:
         raise SystemExit(128 + signum)
 
-    signums = [signal.SIGTERM]
-    if hasattr(signal, "SIGHUP"):
-        signums.append(signal.SIGHUP)
-    previous = {n: signal.signal(n, _exit_on_signal) for n in signums}
+    previous = {}
+    if threading.current_thread() is threading.main_thread():
+        signums = [signal.SIGTERM]
+        sighup = getattr(signal, "SIGHUP", None)
+        if sighup is not None:
+            signums.append(sighup)
+        previous = {n: signal.signal(n, _exit_on_signal) for n in signums}
     try:
         with Camera(ip=args.ip) as cam:
             cam.live_view(colormap=args.colormap, scale=args.scale)
