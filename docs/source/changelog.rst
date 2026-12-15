@@ -14,6 +14,10 @@ Version 0.3.2
   summary when frames are missing (including chunk numbers), even with
   ``verbose=False``, and silences expected ``pyGigEVision.gvsp`` warnings
   during the jumbo-packet size probe (issue #51).
+- **Fixed:** ``Camera.nuc()`` now treats temporary ``BUSY`` (``0x8007``) and
+  ``GENERIC_ERROR`` (``0x8FFF``) GVCP replies while polling
+  ``REG_DEVICE_NOT_READY`` as not ready yet instead of aborting the NUC. Other
+  GVCP errors still raise immediately (issue #45).
 
 Version 0.3.1
 -------------
