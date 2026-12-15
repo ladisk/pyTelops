@@ -105,9 +105,13 @@ _TEMPERATURE_UNSUPPORTED_SENTINEL = -138.30128479003906
 _GVCP_BUSY = 0x8007
 _GVCP_GENERIC_ERROR = 0x8FFF
 _GVCP_BUSY_STATUSES = frozenset({_GVCP_BUSY, _GVCP_GENERIC_ERROR})
-# TDC bits that indicate calibration loading is still in progress even if
-# REG_DEVICE_NOT_READY temporarily reads 0.
-_TDC_CAL_LOADING_MASK = reg.TDC_WAITING_FOR_CAL_INIT | reg.TDC_WAITING_FOR_CAL_DATA
+# TDC bits that indicate calibration loading or image correction is still in
+# progress even if REG_DEVICE_NOT_READY temporarily reads 0.
+_TDC_CAL_LOADING_MASK = (
+    reg.TDC_WAITING_FOR_CAL_INIT
+    | reg.TDC_WAITING_FOR_CAL_DATA
+    | reg.TDC_WAITING_FOR_IMAGE_CORRECTION
+)
 
 # --- Enum string resolution ---
 _ENUM_ALIASES = {
@@ -837,8 +841,8 @@ class Camera:
         ``BUSY`` and ``GENERIC_ERROR`` replies (seen while the camera loads a
         calibration or runs an internal correction) and UDP timeouts are
         treated as not-ready; other :class:`~pyGigEVision.GVCPError` codes
-        raise immediately. Calibration-loading TDC flags also keep waiting
-        even if ``REG_DEVICE_NOT_READY`` already reads 0.
+        raise immediately. Calibration-loading and image-correction TDC flags
+        also keep waiting even if ``REG_DEVICE_NOT_READY`` already reads 0.
 
         While the camera reports it is actively cooling or initialising (its
         TDC status shows a "getting ready" reason), it is waited out for up to
@@ -934,7 +938,7 @@ class Camera:
 
             elapsed = time.monotonic() - start
             budget = cooling_timeout if progressing_seen else timeout
-            if elapsed > budget:
+            if elapsed >= budget:
                 reasons = [desc for flag, desc in _tdc_reasons.items() if tdc & flag]
                 if reasons:
                     why = ", ".join(reasons)
@@ -970,7 +974,7 @@ class Camera:
                 print(f"\rWaiting: {msg} [{elapsed:.0f}s]          ", end="", flush=True)
                 printed = True
 
-            time.sleep(2.0)
+            time.sleep(min(2.0, budget - elapsed))
 
     @property
     def tdc_status(self) -> int:
@@ -1090,13 +1094,55 @@ class Camera:
         if self._needs_ready_wait():
             self.wait_until_ready()
 
+    def _retry_while_busy(self, fn, *, timeout: float = 10.0, sleep_s: float = 0.5):
+        """Call *fn*, retrying while the camera replies with a transient busy error."""
+        deadline: float | None = None
+        while True:
+            try:
+                return fn()
+            except GVCPError as e:
+                if e.status not in _GVCP_BUSY_STATUSES:
+                    raise
+                now = time.monotonic()
+                if deadline is None:
+                    deadline = now + timeout
+                remaining = deadline - now
+                if remaining <= 0:
+                    raise
+                before_wait = now
+                self.wait_until_ready(timeout=remaining)
+                after_wait = time.monotonic()
+                if after_wait - before_wait < sleep_s:
+                    rem_after = deadline - after_wait
+                    if rem_after > 0:
+                        time.sleep(min(sleep_s, rem_after))
+
     def _check_fps_clamped(self, fps_before: float):
         """Warn if a settings change caused the frame rate to be clamped."""
-        fps_after = self._gvcp.read_float(reg.REG_ACQUISITION_FRAME_RATE)
-        if fps_after < fps_before - 0.5:
-            max_hz = self._gvcp.read_float(reg.REG_FRAME_RATE_MAX)
-            import warnings
 
+        def _read_after() -> tuple[float, float | None]:
+            fps_after = self._gvcp.read_float(reg.REG_ACQUISITION_FRAME_RATE)
+            max_hz = (
+                self._gvcp.read_float(reg.REG_FRAME_RATE_MAX)
+                if fps_after < fps_before - 0.5
+                else None
+            )
+            return fps_after, max_hz
+
+        try:
+            fps_after, max_hz = _read_after()
+        except GVCPError as e:
+            if e.status not in _GVCP_BUSY_STATUSES:
+                raise
+            self.wait_until_ready()
+            try:
+                fps_after, max_hz = _read_after()
+            except GVCPError as e2:
+                if e2.status in _GVCP_BUSY_STATUSES:
+                    return
+                raise
+
+        if max_hz is not None:
             warnings.warn(
                 f"Frame rate was reduced from {fps_before:.0f} to "
                 f"{fps_after:.0f} Hz (max for current settings: "
@@ -1221,6 +1267,7 @@ class Camera:
             self._gvcp.write_reg(reg.REG_EXPOSURE_AUTO, reg.ExposureAuto.OFF)
         fps_before = self._gvcp.read_float(reg.REG_ACQUISITION_FRAME_RATE)
         self._gvcp.write_float(reg.REG_EXPOSURE_TIME, us)
+        self._check_ready()
         self._check_fps_clamped(fps_before)
 
     #: Alias for :attr:`integration_time` (backward-compatible).
@@ -1397,6 +1444,7 @@ class Camera:
         self._gvcp.write_reg(
             reg.REG_CALIBRATION_MODE, int(_resolve_enum(mode, reg.CalibrationMode))
         )
+        self._check_ready()
 
     @property
     def resolution(self) -> tuple[int, int]:
@@ -1457,6 +1505,7 @@ class Camera:
         fps_before = self._gvcp.read_float(reg.REG_ACQUISITION_FRAME_RATE)
         self._gvcp.write_reg(reg.REG_WIDTH, w)
         self._gvcp.write_reg(reg.REG_HEIGHT, h + self.HEADER_ROWS)
+        self._check_ready()
         self._check_fps_clamped(fps_before)
 
     @property
@@ -2031,7 +2080,11 @@ class Camera:
             # Preserve upper flags and lower flag bits (DoNotFragment etc.)
             non_size_bits = pkt_reg & ~SC_PACKET_SIZE_MASK
             try:
-                self._gvcp.write_reg(REG_SC_PACKET_SIZE, non_size_bits | target_pkt_size)
+                self._retry_while_busy(
+                    lambda: self._gvcp.write_reg(
+                        REG_SC_PACKET_SIZE, non_size_bits | target_pkt_size
+                    )
+                )
             except GVCPError as e:
                 if not e.status:
                     raise  # timeout or local error, not a rejection
@@ -2073,8 +2126,8 @@ class Camera:
             sock_ip = self._local_ip
         ip_int = struct.unpack(">I", socket.inet_aton(sock_ip))[0]
 
-        self._gvcp.write_reg(REG_SC_DEST_ADDR, ip_int)
-        self._gvcp.write_reg(REG_SC_HOST_PORT, self._gvsp.port)
+        self._retry_while_busy(lambda: self._gvcp.write_reg(REG_SC_DEST_ADDR, ip_int))
+        self._retry_while_busy(lambda: self._gvcp.write_reg(REG_SC_HOST_PORT, self._gvsp.port))
 
         self._gvsp.start()
         self._streaming = True
@@ -2218,7 +2271,7 @@ class Camera:
             return
         if not self._streaming:
             self.start_stream()
-        self._gvcp.write_reg(reg.REG_ACQUISITION_START, 1)
+        self._retry_while_busy(lambda: self._gvcp.write_reg(reg.REG_ACQUISITION_START, 1))
         self._acquiring = True
 
     def acquisition_stop(self) -> None:

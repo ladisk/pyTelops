@@ -12,7 +12,12 @@ from unittest.mock import ANY, MagicMock, PropertyMock, patch
 import numpy as np
 import pytest
 from pyGigEVision import GVCPError, StreamStats
-from pyGigEVision.standard import REG_SC_PACKET_DELAY, REG_SC_PACKET_SIZE
+from pyGigEVision.standard import (
+    REG_SC_DEST_ADDR,
+    REG_SC_HOST_PORT,
+    REG_SC_PACKET_DELAY,
+    REG_SC_PACKET_SIZE,
+)
 
 from pyTelops import registers as reg
 from pyTelops.camera import Camera, _parse_download_headers, discover
@@ -1043,7 +1048,11 @@ class TestWaitUntilReady:
 
     @pytest.mark.parametrize(
         "cal_flag",
-        [reg.TDC_WAITING_FOR_CAL_INIT, reg.TDC_WAITING_FOR_CAL_DATA],
+        [
+            reg.TDC_WAITING_FOR_CAL_INIT,
+            reg.TDC_WAITING_FOR_CAL_DATA,
+            reg.TDC_WAITING_FOR_IMAGE_CORRECTION,
+        ],
     )
     def test_waits_when_not_ready_is_zero_but_cal_flag_set(self, cal_flag):
         # REG_DEVICE_NOT_READY == 0 while CAL_INIT or CAL_DATA is still set -> keep waiting.
@@ -1279,7 +1288,7 @@ class TestConnectAndCheckReadyCalibrationWait:
 
     @pytest.mark.parametrize(
         "mode",
-        ["generic_error", "busy", "cal_init", "cal_data"],
+        ["generic_error", "busy", "cal_init", "cal_data", "image_correction"],
     )
     def test_check_ready_enters_wait_on_busy_or_cal_loading(self, mode):
         cam = _make_fake_connected_camera()
@@ -1296,6 +1305,8 @@ class TestConnectAndCheckReadyCalibrationWait:
                     return reg.TDC_WAITING_FOR_CAL_INIT
                 if mode == "cal_data":
                     return reg.TDC_WAITING_FOR_CAL_DATA
+                if mode == "image_correction":
+                    return reg.TDC_WAITING_FOR_IMAGE_CORRECTION
             return 0
 
         cam._gvcp.read_reg.side_effect = rd
@@ -1311,6 +1322,205 @@ class TestConnectAndCheckReadyCalibrationWait:
             pytest.raises(TimeoutError, match="still busy"),
         ):
             cam._check_ready()
+
+
+class TestCalibrationReloadWaitAndRetry:
+    """Setting changes and stream/acquisition starts wait through calibration reloads (issue #46)."""
+
+    @pytest.mark.parametrize("mode", ["cal_flags", "generic_error"])
+    def test_integration_time_waits_through_cal_reload(self, mode):
+        cam = _make_fake_connected_camera()
+        polls = {"n": 0}
+
+        def rd(addr):
+            if addr == reg.REG_EXPOSURE_AUTO:
+                return reg.ExposureAuto.OFF
+            if addr == reg.REG_DEVICE_NOT_READY:
+                polls["n"] += 1
+                if mode == "generic_error" and polls["n"] <= 3:
+                    raise GVCPError("generic", 0x8FFF)
+                return 0
+            if addr == reg.REG_TDC_STATUS:
+                if mode == "cal_flags" and polls["n"] <= 3:
+                    return reg.TDC_WAITING_FOR_CAL_INIT | reg.TDC_WAITING_FOR_CAL_DATA
+                if mode == "generic_error" and polls["n"] <= 3:
+                    raise GVCPError("generic", 0x8FFF)
+                return 0
+            return 0
+
+        cam._gvcp.read_reg.side_effect = rd
+        cam._gvcp.read_float.return_value = 100.0
+        clk = _FakeClock()
+        with (
+            patch("pyTelops.camera.time.monotonic", clk.monotonic),
+            patch("pyTelops.camera.time.sleep", clk.sleep),
+        ):
+            cam.integration_time = 200.0
+        cam._gvcp.write_float.assert_called_once_with(reg.REG_EXPOSURE_TIME, 200.0)
+        assert polls["n"] == 4
+        assert clk.t == pytest.approx(4.0)
+
+    def test_resolution_and_calibration_mode_check_ready_after_write(self):
+        cam = _make_fake_connected_camera()
+        cam._gvcp.read_float.return_value = 100.0
+        events = []
+
+        def wr(addr, val):
+            events.append(("write", addr, val))
+
+        cam._gvcp.write_reg.side_effect = wr
+        with patch.object(cam, "_check_ready", side_effect=lambda: events.append(("check_ready",))):
+            cam.resolution = (128, 64)
+            cam.calibration_mode = "NUC"
+
+        assert events == [
+            ("write", reg.REG_WIDTH, 128),
+            ("write", reg.REG_HEIGHT, 66),
+            ("check_ready",),
+            ("write", reg.REG_CALIBRATION_MODE, int(reg.CalibrationMode.NUC)),
+            ("check_ready",),
+        ]
+
+    def test_check_fps_clamped_retries_through_generic_error_and_warns(self):
+        cam = _make_fake_connected_camera()
+        calls = {"n": 0}
+
+        def rf(addr):
+            if addr == reg.REG_ACQUISITION_FRAME_RATE:
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    raise GVCPError("generic", 0x8FFF)
+                return 50.0
+            if addr == reg.REG_FRAME_RATE_MAX:
+                return 50.0
+            return 0.0
+
+        cam._gvcp.read_float.side_effect = rf
+        with (
+            patch.object(cam, "wait_until_ready") as wur,
+            pytest.warns(UserWarning, match="Frame rate was reduced from 100 to 50 Hz"),
+        ):
+            cam._check_fps_clamped(100.0)
+        wur.assert_called_once_with()
+        assert calls["n"] == 2
+
+    def test_check_fps_clamped_suppresses_persistent_busy_error(self):
+        cam = _make_fake_connected_camera()
+        cam._gvcp.read_float.side_effect = GVCPError("generic", 0x8FFF)
+        with patch.object(cam, "wait_until_ready") as wur:
+            cam._check_fps_clamped(100.0)
+        wur.assert_called_once_with()
+
+    def test_check_fps_clamped_raises_non_busy_error_immediately(self):
+        cam = _make_fake_connected_camera()
+        cam._gvcp.read_float.side_effect = GVCPError("access denied", 0x8006)
+        with (
+            patch.object(cam, "wait_until_ready") as wur,
+            pytest.raises(GVCPError) as exc,
+        ):
+            cam._check_fps_clamped(100.0)
+        assert exc.value.status == 0x8006
+        wur.assert_not_called()
+
+    def test_acquisition_start_retries_through_generic_error_when_status_zero(self):
+        cam = _make_fake_connected_camera()
+        cam._streaming = True
+        attempts = {"n": 0}
+
+        def wr(addr, val):
+            if addr == reg.REG_ACQUISITION_START:
+                attempts["n"] += 1
+                if attempts["n"] <= 3:
+                    raise GVCPError("generic", 0x8FFF)
+
+        cam._gvcp.write_reg.side_effect = wr
+        clk = _FakeClock()
+        with (
+            patch("pyTelops.camera.time.monotonic", clk.monotonic),
+            patch("pyTelops.camera.time.sleep", clk.sleep),
+        ):
+            cam.acquisition_start()
+        assert cam.is_acquiring is True
+        assert attempts["n"] == 4
+        assert clk.t == pytest.approx(1.5)
+
+    def test_acquisition_start_raises_non_busy_error_immediately(self):
+        cam = _make_fake_connected_camera()
+        cam._streaming = True
+        cam._gvcp.write_reg.side_effect = GVCPError("access denied", 0x8006)
+        clk = _FakeClock()
+        with (
+            patch("pyTelops.camera.time.monotonic", clk.monotonic),
+            patch("pyTelops.camera.time.sleep", clk.sleep),
+            pytest.raises(GVCPError) as exc,
+        ):
+            cam.acquisition_start()
+        assert exc.value.status == 0x8006
+        assert clk.t == 0.0
+
+    def test_start_stream_retries_writes_through_generic_error_when_status_zero(self):
+        cam = _make_fake_connected_camera()
+
+        def rd(addr):
+            if addr == REG_SC_PACKET_SIZE:
+                return 576  # differs from 1500 so write is exercised
+            return 0  # DEVICE_NOT_READY=0, TDC_STATUS=0, PACKET_DELAY=0
+
+        failed_once = set()
+
+        def wr(addr, val):
+            if (
+                addr in {REG_SC_PACKET_SIZE, REG_SC_DEST_ADDR, REG_SC_HOST_PORT}
+                and addr not in failed_once
+            ):
+                failed_once.add(addr)
+                raise GVCPError("generic", 0x8FFF)
+
+        cam._gvcp.read_reg.side_effect = rd
+        cam._gvcp.write_reg.side_effect = wr
+        clk = _FakeClock()
+        with (
+            patch("pyTelops.camera.time.monotonic", clk.monotonic),
+            patch("pyTelops.camera.time.sleep", clk.sleep),
+        ):
+            cam.start_stream()
+        assert cam.is_streaming is True
+        assert failed_once == {REG_SC_PACKET_SIZE, REG_SC_DEST_ADDR, REG_SC_HOST_PORT}
+        assert clk.t == pytest.approx(1.5)
+
+    def test_start_stream_persistent_generic_error_raises_packet_size_error(self):
+        cam = _make_fake_connected_camera()
+        cam._gvcp.read_reg.side_effect = lambda addr: 576 if addr == REG_SC_PACKET_SIZE else 0
+        cam._gvcp.write_reg.side_effect = GVCPError("generic", 0x8FFF)
+        clk = _FakeClock()
+        with (
+            patch("pyTelops.camera.time.monotonic", clk.monotonic),
+            patch("pyTelops.camera.time.sleep", clk.sleep),
+            pytest.raises(GVCPError, match="rejected the stream packet size") as exc,
+        ):
+            cam.start_stream()
+        assert exc.value.status == 0x8FFF
+        assert isinstance(exc.value.__cause__, GVCPError)
+        assert clk.t == pytest.approx(10.0)
+
+    def test_start_stream_non_busy_error_on_dest_addr_raises_immediately(self):
+        cam = _make_fake_connected_camera()
+        cam._gvcp.read_reg.side_effect = lambda addr: 1500 if addr == REG_SC_PACKET_SIZE else 0
+
+        def wr(addr, val):
+            if addr == REG_SC_DEST_ADDR:
+                raise GVCPError("access denied", 0x8006)
+
+        cam._gvcp.write_reg.side_effect = wr
+        clk = _FakeClock()
+        with (
+            patch("pyTelops.camera.time.monotonic", clk.monotonic),
+            patch("pyTelops.camera.time.sleep", clk.sleep),
+            pytest.raises(GVCPError) as exc,
+        ):
+            cam.start_stream()
+        assert exc.value.status == 0x8006
+        assert clk.t == 0.0
 
 
 class TestDiagnosticsSentinel:
