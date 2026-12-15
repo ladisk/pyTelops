@@ -100,6 +100,12 @@ from .header import (  # noqa: E402
 # honour the documented "unsupported -> None" contract (issue #16).
 _TEMPERATURE_UNSUPPORTED_SENTINEL = -138.30128479003906
 
+# GVCP status codes the camera may return while a NUC is running and registers
+# are temporarily unavailable (issue #45).
+_GVCP_BUSY = 0x8007
+_GVCP_GENERIC_ERROR = 0x8FFF
+_GVCP_BUSY_STATUSES = frozenset({_GVCP_BUSY, _GVCP_GENERIC_ERROR})
+
 # --- Enum string resolution ---
 _ENUM_ALIASES = {
     reg.CalibrationMode: {
@@ -2655,7 +2661,9 @@ class Camera:
         Writes the correction mode and (optionally) the external blackbody
         temperature, then triggers the NUC sequence and polls
         ``REG_DEVICE_NOT_READY`` once per second until the camera reports
-        ready.  Many registers are locked by the camera during this time.
+        ready.  Many registers are locked by the camera during this time,
+        and temporary ``BUSY`` or ``GENERIC_ERROR`` GVCP replies while
+        polling are treated as not ready yet.
 
         Parameters
         ----------
@@ -2675,6 +2683,8 @@ class Camera:
         ------
         RuntimeError
             If the camera is not connected.
+        GVCPError
+            If a GVCP command fails with a non-busy status or times out.
         TimeoutError
             If the NUC sequence does not complete within *timeout* seconds.
         """
@@ -2686,11 +2696,25 @@ class Camera:
         self._gvcp.write_reg(reg.REG_IMAGE_CORRECTION, 1)
 
         deadline = time.monotonic() + timeout
-        while time.monotonic() < deadline:
-            if not self._gvcp.read_reg(reg.REG_DEVICE_NOT_READY):
-                return
-            time.sleep(1.0)
-        raise TimeoutError(f"NUC did not complete within {timeout:.0f}s")
+        last_err: GVCPError | None = None
+        while True:
+            try:
+                not_ready = self._gvcp.read_reg(reg.REG_DEVICE_NOT_READY)
+            except GVCPError as e:
+                if e.status not in _GVCP_BUSY_STATUSES:
+                    raise
+                last_err = e
+            else:
+                last_err = None
+                if not not_ready:
+                    return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                msg = f"NUC did not complete within {timeout:.0f}s"
+                if last_err is not None:
+                    raise TimeoutError(msg) from last_err
+                raise TimeoutError(msg)
+            time.sleep(min(1.0, remaining))
 
     # ==========================================================
     # Diagnostics
