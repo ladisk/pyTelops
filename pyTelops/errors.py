@@ -28,6 +28,10 @@ class DownloadStats:
     resend_failed: int = 0
     recovered_by_retry: int = 0
     first_pass_n_complete: int = 0
+    #: Number of download rounds executed (1 for a clean initial pass,
+    #: ``1 + recovery_rounds`` with retries, including any partial round
+    #: stopped by ``max_duration``).
+    n_rounds: int = 0
     throughput_mbps: float = 0.0
     elapsed_s: float = 0.0
     packet_size_used: int = 1500
