@@ -111,6 +111,28 @@ class TestLiveSignals:
         self._run(live_side_effect=KeyboardInterrupt())
         assert signal.getsignal(signal.SIGTERM) is before
 
+    def test_worker_thread_skips_signal_handlers(self):
+        import threading
+
+        errors: list[BaseException] = []
+        mock_cam = MagicMock()
+
+        def worker():
+            try:
+                with patch("pyTelops.camera.Camera") as cls:
+                    cls.return_value.__enter__ = MagicMock(return_value=mock_cam)
+                    cls.return_value.__exit__ = MagicMock(return_value=False)
+                    assert main(["live"]) == 0
+            except BaseException as exc:
+                errors.append(exc)
+
+        t = threading.Thread(target=worker)
+        t.start()
+        t.join()
+
+        assert errors == []
+        mock_cam.live_view.assert_called_once()
+
     def test_setup_linux_mentions_usb_adapters(self, capsys):
         with patch("platform.system", return_value="Linux"):
             assert main(["setup"]) == 0

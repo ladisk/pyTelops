@@ -468,8 +468,11 @@ class SimCamera:
         order_tolerance: float = 0.05,
         chunk_size: int = 1000,
         return_headers: bool = False,
+        max_duration: float | None = None,
     ):
         self._check_connected()
+        if max_duration is not None and max_duration <= 0:
+            raise ValueError("max_duration must be positive")
         self.calls["buffer_download"] += 1
         self.last_download_stats = None
         recorded = self.world.seq_frames.get(sequence, 0)
@@ -483,11 +486,15 @@ class SimCamera:
         self.download_calls.append((start_frame, n_frames))
         time.sleep(self.slice_delay_s)
         if self.download_fault == "integrity":
-            stats = DownloadStats(n_frames=n_frames - 3, n_incomplete=3)
+            stats = DownloadStats(n_frames=n_frames - 3, n_incomplete=3, n_rounds=1)
             self.last_download_stats = stats
             raise FrameIntegrityError("3 frames could not be recovered", stats=stats)
         self.last_download_stats = DownloadStats(
-            n_frames=n_frames, elapsed_s=0.01, packet_size_used=1500, bitrate_used=1000.0
+            n_frames=n_frames,
+            n_rounds=1,
+            elapsed_s=0.01,
+            packet_size_used=1500,
+            bitrate_used=1000.0,
         )
         if self.download_fault == "out_of_order":  # tolerated by the driver, still a warning sign
             self.last_download_stats.n_out_of_order = 2
