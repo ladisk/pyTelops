@@ -377,7 +377,15 @@ class TestAcquisitionAPI:
         cam = _make_fake_connected_camera()
         with patch("pyTelops.gui.LiveView") as mock_lv:
             cam.live_view(colormap="hot", scale=3, packet_delay=2000)
-        mock_lv.assert_called_once_with(cam, colormap="hot", scale=3, packet_delay=2000)
+        mock_lv.assert_called_once_with(
+            cam,
+            colormap="hot",
+            scale=3,
+            reference=None,
+            boxes=(),
+            edge_percentile=90.0,
+            packet_delay=2000,
+        )
         mock_lv.return_value.run.assert_called_once_with()
 
     def test_grab_uses_acquisition_lifecycle(self):

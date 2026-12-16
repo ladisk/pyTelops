@@ -18,7 +18,18 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import math
 import sys
+
+
+def _non_negative_finite_float(value: str) -> float:
+    try:
+        parsed = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid float value: {value!r}") from exc
+    if not math.isfinite(parsed) or parsed < 0.0:
+        raise argparse.ArgumentTypeError("must be a non-negative finite number")
+    return parsed
 
 
 def cmd_discover(args: argparse.Namespace) -> int:
@@ -94,6 +105,13 @@ def cmd_live(args: argparse.Namespace) -> int:
         return 2
 
     from .camera import Camera
+    from .gui import _validate_edge_percentile, load_reference, parse_box
+
+    edge_percentile = _validate_edge_percentile(getattr(args, "edge_percentile", 90.0))
+    raw_boxes = getattr(args, "box", None) or []
+    boxes = [parse_box(spec) for spec in raw_boxes]
+    ref_arg = getattr(args, "reference", None)
+    reference = load_reference(ref_arg) if ref_arg is not None else None
 
     def _exit_on_signal(signum: int, frame: object) -> None:
         raise SystemExit(128 + signum)
@@ -110,6 +128,9 @@ def cmd_live(args: argparse.Namespace) -> int:
             cam.live_view(
                 colormap=args.colormap,
                 scale=args.scale,
+                reference=reference,
+                boxes=boxes,
+                edge_percentile=edge_percentile,
                 packet_delay=packet_delay,
             )
     finally:
@@ -191,7 +212,14 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
     from . import doctor
 
-    checks, camera = doctor.run_doctor(ip=args.ip, stream=args.stream, frames=args.frames)
+    progress = sys.stderr if args.wait > 0 and not args.json else None
+    checks, camera = doctor.run_doctor(
+        ip=args.ip,
+        stream=args.stream,
+        frames=args.frames,
+        wait=args.wait,
+        progress=progress,
+    )
     if args.json:
         print(json.dumps(doctor.report_dict(checks, camera), separators=(",", ":")))
     else:
@@ -247,6 +275,25 @@ def main(argv: list[str] | None = None) -> int:
     p_live.add_argument("--colormap", default="inferno", help="Colormap name")
     p_live.add_argument("--scale", type=int, default=2, help="Display scale factor")
     p_live.add_argument(
+        "--reference",
+        default=None,
+        metavar="FILE",
+        help="Reference frame (.npy or .npz) to overlay as edges",
+    )
+    p_live.add_argument(
+        "--box",
+        action="append",
+        default=[],
+        metavar="R0,R1,C0,C1",
+        help="Reference ROI box as r0,r1,c0,c1 in pixels (repeatable)",
+    )
+    p_live.add_argument(
+        "--edge-percentile",
+        type=float,
+        default=90.0,
+        help="Gradient percentile threshold for reference edges (default: 90)",
+    )
+    p_live.add_argument(
         "--packet-delay",
         type=int,
         default=None,
@@ -264,6 +311,15 @@ def main(argv: list[str] | None = None) -> int:
         "--stream", action="store_true", help="Connect and test frame delivery (changes state)"
     )
     p_doc.add_argument("--frames", type=int, default=20, help="Frames for --stream (default 20)")
+    p_doc.add_argument(
+        "--wait",
+        nargs="?",
+        type=_non_negative_finite_float,
+        const=60.0,
+        default=0.0,
+        metavar="SECONDS",
+        help="Retry discovery for up to SECONDS while the camera boots (default 60 when flag is given without a value)",
+    )
 
     # mcp
     p_mcp = sub.add_parser("mcp", help="Run the MCP server on stdio (requires the mcp extra)")

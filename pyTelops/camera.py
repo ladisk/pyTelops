@@ -65,8 +65,9 @@ import socket
 import struct
 import time
 import warnings
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, suppress
+from pathlib import Path
 
 import numpy as np
 import psutil
@@ -5735,6 +5736,9 @@ class Camera:
         self,
         colormap: str = "inferno",
         scale: int = 2,
+        reference: str | Path | np.ndarray | None = None,
+        boxes: Sequence[tuple[int, int, int, int]] = (),
+        edge_percentile: float = 90.0,
         packet_delay: int | None = None,
     ) -> None:
         """Open a live thermal image viewer window.
@@ -5756,6 +5760,15 @@ class Camera:
         scale : int, optional
             Integer upscale factor applied to each dimension of the displayed
             image.  ``2`` (default) doubles the width and height.
+        reference : str, pathlib.Path, or numpy.ndarray, optional
+            Reference frame or stack (``.npy``, ``.npz``, or 2-D/3-D array)
+            whose edges are overlaid in magenta for remounting alignment.
+        boxes : sequence of tuple of int, optional
+            Reference ROI rectangles ``(r0, r1, c0, c1)`` in image pixels,
+            drawn in magenta.
+        edge_percentile : float, optional
+            Gradient-magnitude percentile threshold in ``(0, 100)`` for
+            extracting reference edges. Default ``90.0``.
         packet_delay : int or None, optional
             Inter-packet delay in camera timer ticks for live streaming.
             When ``None`` (default) and no :attr:`packet_delay` was set on
@@ -5771,13 +5784,22 @@ class Camera:
         ImportError
             If the ``gui`` extra is not installed.
         ValueError
-            If *packet_delay* is negative.
+            If *reference*, *boxes*, or *edge_percentile* is invalid or does
+            not match the camera resolution, or if *packet_delay* is negative.
         TypeError
             If *packet_delay* is not an integer or ``None``.
         """
         from .gui import LiveView
 
-        viewer = LiveView(self, colormap=colormap, scale=scale, packet_delay=packet_delay)
+        viewer = LiveView(
+            self,
+            colormap=colormap,
+            scale=scale,
+            reference=reference,
+            boxes=boxes,
+            edge_percentile=edge_percentile,
+            packet_delay=packet_delay,
+        )
         viewer.run()
 
     # ==========================================================
