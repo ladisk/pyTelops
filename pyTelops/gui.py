@@ -30,12 +30,17 @@ Features:
 from __future__ import annotations
 
 import contextlib
+import logging
 import signal
 import threading
 import time
+from collections import deque
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
+from pyGigEVision import GVCPError
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from .camera import Camera
@@ -67,6 +72,13 @@ LOUPE_SRC = 32  # side of the magnified region, image pixels
 LOUPE_SIZE = 192  # side of the loupe on screen, display pixels
 SHARPNESS_SMOOTHING = 0.15  # weight of the newest frame in the shown score
 _EDGE = 2  # pixels lost at each border by the 3x3 smoothing plus the gradient
+
+# Live-streaming inter-packet delay (camera timer ticks) and adaptive step-up
+_LIVE_PACKET_DELAY_STEPS = (1000, 2000, 5000)
+_ADAPTIVE_DROP_WINDOW_S = 2.0
+_ADAPTIVE_DROP_THRESHOLD = 3
+_ADAPTIVE_STEP_COOLDOWN_S = 2.0
+_MAX_DRAIN_PER_TICK = 64
 
 
 def _gradients(img: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -182,13 +194,38 @@ def build_lut(cmap_name: str) -> np.ndarray:
 class LiveView:
     """Tkinter-based live thermal image viewer.
 
-    Args:
-        camera: Connected Camera instance.
-        colormap: Initial matplotlib colormap name.
-        scale: Display upscale factor.
+    Parameters
+    ----------
+    camera : Camera
+        Connected :class:`~pyTelops.camera.Camera` instance.
+    colormap : str, optional
+        Initial matplotlib colormap name. Default ``"inferno"``.
+    scale : int, optional
+        Display upscale factor. Default ``2``.
+    packet_delay : int or None, optional
+        Inter-packet delay in camera timer ticks for live streaming. When
+        ``None`` (default) and no ``packet_delay`` was set on *camera*
+        beforehand, starts at 1000 ticks and steps up automatically on
+        incomplete frames. Pass an integer (including ``0``) to fix the
+        delay and disable adaptive step-up.
     """
 
-    def __init__(self, camera: Camera, colormap: str = "inferno", scale: int = 2):
+    def __init__(
+        self,
+        camera: Camera,
+        colormap: str = "inferno",
+        scale: int = 2,
+        packet_delay: int | None = None,
+    ):
+        if packet_delay is not None:
+            if isinstance(packet_delay, bool) or not isinstance(packet_delay, int):
+                raise TypeError(
+                    f"packet_delay must be a non-negative integer, got "
+                    f"{type(packet_delay).__name__}."
+                )
+            if packet_delay < 0:
+                raise ValueError(f"packet_delay must be non-negative, got {packet_delay}.")
+
         _check_gui_deps()
 
         self.cam = camera
@@ -314,16 +351,136 @@ class LiveView:
         self._stop_requested = False
         self._last_frame_t = time.monotonic()
         self._stall_warned = False
+        self._incomplete_dropped = 0
+        self._drop_times: deque[float] = deque()
+        self._last_status_base: str | None = None
+        self._adaptive_delay = False
+        self._delay_step_idx = 0
+        self._last_delay_step_t: float | None = None
+        self._packet_delay_changed = False
+        self._prev_packet_delay_override: int | None = None
+        self._prev_packet_delay_reg: int | None = None
 
         try:
+            self._configure_packet_delay(packet_delay)
             self.cam.acquisition_start()
         except BaseException:
             self.running = False
+            self._restore_packet_delay()
             with contextlib.suppress(Exception):
                 self.root.destroy()
             raise
 
         self.root.after(1, self.update)
+
+    def _save_prev_packet_delay_reg(self) -> None:
+        """Record the camera's current packet_delay register value for teardown restoration."""
+        try:
+            reg_val = self.cam.packet_delay
+        except Exception:
+            reg_val = None
+        self._prev_packet_delay_reg = (
+            reg_val if isinstance(reg_val, int) and not isinstance(reg_val, bool) else None
+        )
+
+    def _configure_packet_delay(self, packet_delay: int | None) -> None:
+        """Apply live-streaming packet_delay and configure adaptive step-up."""
+        raw_override = getattr(self.cam, "_packet_delay_override", None)
+        prev_override = (
+            raw_override
+            if isinstance(raw_override, int) and not isinstance(raw_override, bool)
+            else None
+        )
+        self._prev_packet_delay_override = prev_override
+
+        if packet_delay is not None:
+            self._save_prev_packet_delay_reg()
+            try:
+                self.cam.packet_delay = packet_delay
+                self._packet_delay_changed = True
+            except GVCPError:
+                logger.debug("Camera rejected initial packet_delay=%d", packet_delay)
+            self._adaptive_delay = False
+        elif prev_override is None:
+            self._save_prev_packet_delay_reg()
+            initial_delay = _LIVE_PACKET_DELAY_STEPS[0]
+            try:
+                self.cam.packet_delay = initial_delay
+                self._packet_delay_changed = True
+                self._adaptive_delay = True
+                self._delay_step_idx = 0
+            except GVCPError:
+                logger.debug("Camera rejected default live packet_delay=%d", initial_delay)
+                self._adaptive_delay = False
+        else:
+            self._adaptive_delay = False
+
+    def _restore_packet_delay(self) -> None:
+        """Restore the camera's prior packet_delay if LiveView modified it."""
+        if not getattr(self, "_packet_delay_changed", False):
+            return
+        prev_override = getattr(self, "_prev_packet_delay_override", None)
+        prev_reg = getattr(self, "_prev_packet_delay_reg", None)
+        if prev_override is not None:
+            with contextlib.suppress(Exception):
+                self.cam.packet_delay = prev_override
+            with contextlib.suppress(Exception):
+                if hasattr(self.cam, "_packet_delay_override"):
+                    self.cam._packet_delay_override = prev_override
+        else:
+            if prev_reg is not None:
+                with contextlib.suppress(Exception):
+                    self.cam.packet_delay = prev_reg
+            with contextlib.suppress(Exception):
+                if hasattr(self.cam, "_packet_delay_override"):
+                    self.cam._packet_delay_override = None
+        self._packet_delay_changed = False
+
+    def _record_incomplete_drop(self) -> None:
+        """Count a dropped incomplete frame and step up packet_delay if warranted."""
+        self._incomplete_dropped = getattr(self, "_incomplete_dropped", 0) + 1
+        if not getattr(self, "_adaptive_delay", False):
+            return
+        now = time.monotonic()
+        last_step_t = getattr(self, "_last_delay_step_t", None)
+        if last_step_t is not None and (now - last_step_t) < _ADAPTIVE_STEP_COOLDOWN_S:
+            return
+        drop_times = getattr(self, "_drop_times", None)
+        if drop_times is None:
+            drop_times = deque()
+            self._drop_times = drop_times
+        drop_times.append(now)
+        cutoff = now - _ADAPTIVE_DROP_WINDOW_S
+        while drop_times and drop_times[0] < cutoff:
+            drop_times.popleft()
+        if len(drop_times) < _ADAPTIVE_DROP_THRESHOLD:
+            return
+        step_idx = getattr(self, "_delay_step_idx", 0)
+        next_idx = step_idx + 1
+        if next_idx >= len(_LIVE_PACKET_DELAY_STEPS):
+            self._adaptive_delay = False
+            return
+        next_delay = _LIVE_PACKET_DELAY_STEPS[next_idx]
+        try:
+            self.cam.packet_delay = next_delay
+        except GVCPError:
+            logger.warning(
+                "Camera rejected live packet_delay=%d; disabling adaptive step-up.",
+                next_delay,
+            )
+            self._adaptive_delay = False
+            return
+        self._delay_step_idx = next_idx
+        self._last_delay_step_t = now
+        self._packet_delay_changed = True
+        drop_times.clear()
+        logger.info(
+            "Stepped live packet_delay up to %d ticks after %d incomplete frames.",
+            next_delay,
+            self._incomplete_dropped,
+        )
+        if next_idx >= len(_LIVE_PACKET_DELAY_STEPS) - 1:
+            self._adaptive_delay = False
 
     def _on_cmap_change(self, event: object = None) -> None:
         """Rebuild the LUT when the user selects a different colormap."""
@@ -452,18 +609,43 @@ class LiveView:
         return None
 
     def update(self) -> None:
-        """Fetch the next frame, update the canvas, and schedule the next tick."""
+        """Fetch the next complete frame, update the canvas, and schedule the next tick."""
         if self._stop_requested:
             self.on_close()
             return
         if not self.running:
             return
 
-        # Pull raw frame with headers - the viewer reads cal_mode and
-        # calibration parameters out of the header bytes itself.
-        frame = self.cam.read_frame(timeout=0.05, convert=False, strip_header=False)
+        # Pull raw frames with headers - the viewer reads cal_mode and
+        # calibration parameters out of the header bytes itself. Drain any
+        # queued frames in a bounded loop, discarding incomplete frames and
+        # keeping the newest complete frame.
+        best_complete: np.ndarray | None = None
+        result = self.cam.read_frame_with_info(timeout=0.05, convert=False, strip_header=False)
+        drained = 0
+        while result is not None:
+            raw_frame, info = result
+            if info.get("complete", True):
+                best_complete = raw_frame
+            else:
+                self._record_incomplete_drop()
+            drained += 1
+            if drained >= _MAX_DRAIN_PER_TICK:
+                break
+            result = self.cam.read_frame_with_info(timeout=0.0, convert=False, strip_header=False)
 
+        frame = best_complete
         if frame is None:
+            dropped = getattr(self, "_incomplete_dropped", 0)
+            if dropped > 0:
+                status_var = getattr(self, "status_var", None)
+                if status_var is not None:
+                    base = getattr(self, "_last_status_base", None)
+                    suffix = f"{dropped} incomplete dropped"
+                    if base:
+                        status_var.set(f"{base}  |  {suffix}")
+                    else:
+                        status_var.set(f"Waiting for complete frame  |  {suffix}")
             stalled_s = time.monotonic() - self._last_frame_t
             if stalled_s >= 3.0 and not self._stall_warned:
                 self._stall_warned = True
@@ -562,11 +744,17 @@ class LiveView:
             # Stats
             mean_val = float(img.mean())
             u = self._unit
-            self.status_var.set(
+            base_status = (
                 f"{self.width}x{self.img_height}  |  "
                 f"{self.fps:.1f} fps  |  "
                 f"min={vmin:.1f}  max={vmax:.1f}  mean={mean_val:.1f} {u}"
             )
+            self._last_status_base = base_status
+            dropped = getattr(self, "_incomplete_dropped", 0)
+            if dropped > 0:
+                self.status_var.set(f"{base_status}  |  {dropped} incomplete dropped")
+            else:
+                self.status_var.set(base_status)
 
             # Cursor readout
             temp = self._get_temp_at(self._mouse_img_x, self._mouse_img_y)
@@ -630,6 +818,7 @@ class LiveView:
             try:
                 with contextlib.suppress(Exception):
                     self.cam.stop_stream()
+                self._restore_packet_delay()
             finally:
                 with contextlib.suppress(Exception):
                     self.root.destroy()

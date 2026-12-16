@@ -85,6 +85,14 @@ def cmd_live(args: argparse.Namespace) -> int:
     import signal
     import threading
 
+    packet_delay = getattr(args, "packet_delay", None)
+    if packet_delay is not None and packet_delay < 0:
+        print(
+            f"Error: --packet-delay must be non-negative, got {packet_delay}",
+            file=sys.stderr,
+        )
+        return 2
+
     from .camera import Camera
 
     def _exit_on_signal(signum: int, frame: object) -> None:
@@ -99,7 +107,11 @@ def cmd_live(args: argparse.Namespace) -> int:
         previous = {n: signal.signal(n, _exit_on_signal) for n in signums}
     try:
         with Camera(ip=args.ip) as cam:
-            cam.live_view(colormap=args.colormap, scale=args.scale)
+            cam.live_view(
+                colormap=args.colormap,
+                scale=args.scale,
+                packet_delay=packet_delay,
+            )
     finally:
         for n, handler in previous.items():
             signal.signal(n, handler)
@@ -234,6 +246,12 @@ def main(argv: list[str] | None = None) -> int:
     p_live.add_argument("--ip", default=None)
     p_live.add_argument("--colormap", default="inferno", help="Colormap name")
     p_live.add_argument("--scale", type=int, default=2, help="Display scale factor")
+    p_live.add_argument(
+        "--packet-delay",
+        type=int,
+        default=None,
+        help="Inter-packet delay in camera timer ticks (default: auto 1000..5000)",
+    )
 
     # setup
     sub.add_parser("setup", help="Configure OS for GigE Vision")

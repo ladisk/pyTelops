@@ -286,6 +286,100 @@ class TestAcquisitionAPI:
         assert result.shape == (4, 8)
         assert (result == 25.0).all()
 
+    def test_read_frame_with_info_raises_without_active_acquisition(self):
+        cam = _make_fake_connected_camera()
+        with pytest.raises(RuntimeError, match="acquisition not active"):
+            cam.read_frame_with_info()
+
+    def test_read_frame_with_info_returns_none_on_timeout(self):
+        cam = _make_fake_connected_camera()
+        cam._gvsp.get_frame_with_info.return_value = None
+        with patch.object(cam, "start_stream"):
+            cam.acquisition_start()
+        assert cam.read_frame_with_info(timeout=0.1) is None
+
+    def test_read_frame_with_info_returns_frame_and_info_strip_header(self):
+        cam = _make_fake_connected_camera()
+        raw = np.zeros((6, 8), dtype=np.uint16)
+        raw[2:, :] = 42
+        info = {"block_id": 7, "complete": True, "missing_packets": 0}
+        cam._gvsp.get_frame_with_info.return_value = (raw, info)
+        with patch.object(cam, "start_stream"):
+            cam.acquisition_start()
+        result = cam.read_frame_with_info(timeout=0.0, convert=False, strip_header=True)
+        assert result is not None
+        frame, returned_info = result
+        assert frame.shape == (4, 8)
+        assert (frame == 42).all()
+        assert returned_info is info
+
+    def test_read_frame_with_info_keeps_header_when_requested(self):
+        cam = _make_fake_connected_camera()
+        raw = np.full((6, 8), 17, dtype=np.uint16)
+        info = {"block_id": 8, "complete": False, "missing_packets": 3}
+        cam._gvsp.get_frame_with_info.return_value = (raw, info)
+        with patch.object(cam, "start_stream"):
+            cam.acquisition_start()
+        result = cam.read_frame_with_info(timeout=0.0, convert=False, strip_header=False)
+        assert result is not None
+        frame, returned_info = result
+        assert frame.shape == (6, 8)
+        assert returned_info == info
+
+    def test_read_frame_with_info_applies_calibration_when_convert_true(self):
+        cam = _make_fake_connected_camera()
+        raw = np.zeros((6, 8), dtype=np.uint16)
+        calibrated = np.full((4, 8), 31.5, dtype=np.float32)
+        info = {"block_id": 9, "complete": True}
+        cam._gvsp.get_frame_with_info.return_value = (raw, info)
+        with patch.object(cam, "start_stream"):
+            cam.acquisition_start()
+        with patch.object(cam, "_apply_calibration", return_value=calibrated) as mock_cal:
+            result = cam.read_frame_with_info(timeout=0.0, convert=True)
+        mock_cal.assert_called_once()
+        assert result is not None
+        frame, returned_info = result
+        assert frame.shape == (4, 8)
+        assert (frame == 31.5).all()
+        assert returned_info is info
+
+    def test_read_frame_with_info_latest_drains_queue(self):
+        cam = _make_fake_connected_camera()
+        f1 = (np.full((6, 8), 10, dtype=np.uint16), {"block_id": 1, "complete": True})
+        f2 = (np.full((6, 8), 20, dtype=np.uint16), {"block_id": 2, "complete": False})
+        cam._gvsp.get_frame_with_info.side_effect = [f1, f2, None]
+        with patch.object(cam, "start_stream"):
+            cam.acquisition_start()
+        result = cam.read_frame_with_info(latest=True, convert=False, strip_header=False)
+        assert cam._gvsp.get_frame_with_info.call_count == 3
+        assert result is not None
+        frame, info = result
+        assert (frame == 20).all()
+        assert info["block_id"] == 2
+        assert info["complete"] is False
+
+    def test_read_frame_with_info_latest_blocks_when_queue_empty(self):
+        cam = _make_fake_connected_camera()
+        fresh = (np.full((6, 8), 99, dtype=np.uint16), {"block_id": 5, "complete": True})
+        cam._gvsp.get_frame_with_info.side_effect = [None, fresh]
+        with patch.object(cam, "start_stream"):
+            cam.acquisition_start()
+        result = cam.read_frame_with_info(
+            latest=True, timeout=0.1, convert=False, strip_header=False
+        )
+        assert result is not None
+        frame, info = result
+        assert (frame == 99).all()
+        assert info["block_id"] == 5
+        assert cam._gvsp.get_frame_with_info.call_count == 2
+
+    def test_live_view_forwards_packet_delay(self):
+        cam = _make_fake_connected_camera()
+        with patch("pyTelops.gui.LiveView") as mock_lv:
+            cam.live_view(colormap="hot", scale=3, packet_delay=2000)
+        mock_lv.assert_called_once_with(cam, colormap="hot", scale=3, packet_delay=2000)
+        mock_lv.return_value.run.assert_called_once_with()
+
     def test_grab_uses_acquisition_lifecycle(self):
         """grab() should set _acquiring during the call and clear it after."""
         cam = _make_fake_connected_camera()
