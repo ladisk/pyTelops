@@ -26,6 +26,9 @@ Version 0.3.2
   ``GENERIC_ERROR`` (``0x8FFF``) GVCP replies while polling
   ``REG_DEVICE_NOT_READY`` as not ready yet instead of aborting the NUC. Other
   GVCP errors still raise immediately (issue #45).
+- **Fixed:** ``pytelops live`` and ``cam.live_view()`` now exit cleanly on
+  Ctrl-C (SIGINT), SIGTERM, and SIGHUP instead of leaving the Tk window
+  stuck open (issue #52).
 
 Version 0.3.1
 -------------
