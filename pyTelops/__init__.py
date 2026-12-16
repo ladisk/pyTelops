@@ -25,12 +25,15 @@ from .camera import Camera, discover
 from .connection import ConnectionReport, tune_connection
 from .errors import DownloadStats, FrameIntegrityError
 from .header import (
+    SPECIAL_PIXEL_MIN,
     BufferingFlag,
     FrameHeader,
+    SpecialPixel,
     header_frame_ids,
     header_timestamps,
     parse_header,
     parse_headers,
+    special_pixel_counts,
 )
 from .provisioning import force_ip
 from .registers import (
@@ -77,10 +80,13 @@ __all__ = [
     "FrameIntegrityError",
     "FrameHeader",
     "BufferingFlag",
+    "SPECIAL_PIXEL_MIN",
+    "SpecialPixel",
     "parse_header",
     "parse_headers",
     "header_timestamps",
     "header_frame_ids",
+    "special_pixel_counts",
     "tune_connection",
     "__version__",
 ]

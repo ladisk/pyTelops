@@ -22,6 +22,9 @@ from pyGigEVision.standard import (
 from pyTelops import registers as reg
 from pyTelops.camera import Camera, _parse_download_headers, discover
 from pyTelops.header import (
+    HDR_CAL_MODE,
+    HDR_DATA_EXP,
+    HDR_DATA_OFFSET,
     HDR_FRAME_ID,
     HDR_POSIX_TIME,
     HDR_SIGNATURE,
@@ -30,6 +33,7 @@ from pyTelops.header import (
     HDR_XML_MINOR,
     HEADER_BYTES,
     SIGNATURE,
+    SpecialPixel,
 )
 
 
@@ -2677,3 +2681,329 @@ class TestNuc:
             cam.nuc(timeout=0.0)
         assert cam._gvcp.read_reg.call_count == 1
         mock_sleep.assert_not_called()
+
+
+def _make_calibrated_frame(
+    pixel_value: int,
+    *,
+    cal_mode: int = 2,
+    width: int = 20,
+    height: int = 4,
+    data_exp: int = -8,
+    data_offset: float = 273.15,
+    header_fill: int = 0,
+) -> np.ndarray:
+    """Build a synthetic uint16 frame with 2 Telops header rows."""
+    header = bytearray(2 * width * 2)
+    if header_fill:
+        hdr_arr = np.full((2, width), header_fill, dtype=np.uint16)
+        header = bytearray(hdr_arr.tobytes())
+    struct.pack_into("<f", header, HDR_DATA_OFFSET, data_offset)
+    struct.pack_into("<b", header, HDR_DATA_EXP, data_exp)
+    header[HDR_CAL_MODE] = cal_mode
+    header_arr = np.frombuffer(bytes(header), dtype=np.uint16).reshape(2, width)
+    data_arr = np.full((height, width), pixel_value, dtype=np.uint16)
+    return np.vstack([header_arr, data_arr])
+
+
+class TestSpecialPixelWarnings:
+    """Special pixel saturation/range warnings across grab, acquire, and buffer_download."""
+
+    @pytest.mark.parametrize(
+        "tag",
+        [
+            SpecialPixel.SATURATED,
+            SpecialPixel.OVER_CAL_RANGE,
+            SpecialPixel.UNDER_CAL_RANGE,
+            SpecialPixel.DIGITAL_SAT_HIGH,
+            SpecialPixel.DIGITAL_SAT_LOW,
+        ],
+    )
+    @pytest.mark.parametrize("convert", [False, True])
+    def test_grab_warns_and_logs_in_rt_mode(self, tag, convert, caplog):
+        cam = _make_fake_connected_camera()
+        frame = _make_calibrated_frame(7424, cal_mode=int(reg.CalibrationMode.RT))
+        frame[2, 0] = int(tag)
+        frame[2, 1] = int(tag)
+        cam._gvsp.get_frame.return_value = frame
+
+        with (
+            caplog.at_level("WARNING", logger="pyTelops.camera"),
+            pytest.warns(UserWarning, match=f"{tag.name}=2"),
+        ):
+            out = cam.grab(convert=convert)
+
+        assert out is not None
+        assert f"{tag.name}=2" in caplog.text
+        assert "integration_time" in caplog.text
+
+    @pytest.mark.parametrize(
+        "cal_mode", [int(reg.CalibrationMode.RAW), int(reg.CalibrationMode.RAW0)]
+    )
+    def test_grab_does_not_warn_in_raw_mode(self, cal_mode):
+        cam = _make_fake_connected_camera()
+        frame = _make_calibrated_frame(
+            int(SpecialPixel.SATURATED), cal_mode=cal_mode, data_exp=0, data_offset=0.0
+        )
+        cam._gvsp.get_frame.return_value = frame
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            cam.grab(convert=False)
+        assert [w for w in caught if issubclass(w.category, UserWarning)] == []
+
+    @pytest.mark.parametrize("tag", [SpecialPixel.BAD_PIXEL, SpecialPixel.BLANK_IMAGE_TRANSLATION])
+    def test_grab_does_not_warn_for_lone_bad_pixel_or_blank_translation(self, tag):
+        cam = _make_fake_connected_camera()
+        frame = _make_calibrated_frame(7424, cal_mode=int(reg.CalibrationMode.RT))
+        frame[2, 0] = int(tag)
+        cam._gvsp.get_frame.return_value = frame
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            cam.grab(convert=True)
+        assert [w for w in caught if issubclass(w.category, UserWarning)] == []
+
+    def test_clean_rt_frame_with_ffff_in_header_does_not_warn(self):
+        cam = _make_fake_connected_camera()
+        frame = _make_calibrated_frame(
+            7424, cal_mode=int(reg.CalibrationMode.RT), header_fill=0xFFFF
+        )
+        cam._gvsp.get_frame.return_value = frame
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            cam.grab(convert=False)
+        assert [w for w in caught if issubclass(w.category, UserWarning)] == []
+
+    def test_acquire_emits_single_warning_for_batch(self):
+        cam = _make_fake_connected_camera()
+        frames = []
+        for _ in range(4):
+            f = _make_calibrated_frame(7424, cal_mode=int(reg.CalibrationMode.RT))
+            f[2, :3] = int(SpecialPixel.SATURATED)
+            frames.append(f)
+        cam._gvsp.get_frame.side_effect = frames
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            out = cam.acquire(4, convert=False)
+
+        assert out.shape == (4, 4, 20)
+        user_warnings = [w for w in caught if issubclass(w.category, UserWarning)]
+        assert len(user_warnings) == 1
+        assert "SATURATED=12" in str(user_warnings[0].message)
+        assert "4 frame(s)" in str(user_warnings[0].message)
+
+    @pytest.mark.parametrize("convert", [False, True])
+    def test_buffer_download_emits_single_warning_for_batch(self, convert):
+        cam = _make_fake_connected_camera()
+        cam._gvsp.stats = SimpleNamespace(resend_requested=0, resend_recovered=0, resend_failed=0)
+
+        def fake_range(frame_id, count, **kwargs):
+            out = {}
+            for off in range(count):
+                f = _make_calibrated_frame(
+                    7424, cal_mode=int(reg.CalibrationMode.RT), width=64, height=4
+                )
+                f[2, 0] = int(SpecialPixel.OVER_CAL_RANGE)
+                out[off] = (f, {"missing_packets": 0, "timestamp": frame_id + off})
+            return out
+
+        cam._download_range = MagicMock(side_effect=fake_range)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            data = cam.buffer_download(n_frames=3, convert=convert, verbose=False)
+
+        assert data.shape == (3, 4, 64)
+        user_warnings = [w for w in caught if issubclass(w.category, UserWarning)]
+        assert len(user_warnings) == 1
+        assert "OVER_CAL_RANGE=3" in str(user_warnings[0].message)
+
+    def test_small_synthetic_frame_is_ignored_safely(self):
+        cam = _make_fake_connected_camera()
+        small = np.full((4, 4), 65535, dtype=np.uint16)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            cam._warn_special_pixels(small)
+        assert caught == []
+
+
+class TestExposureCurveHelpers:
+    """USB exposure-curve resolution, interpolation helpers, and setter warnings."""
+
+    @staticmethod
+    def _write_usb_dir(tmp_path):
+        (tmp_path / "TEL08050_1625659350_EL08886_MF08574_FW0_IM0_SWD0.tsco").touch()
+        et_dir = tmp_path / "estimated_ExposureTimes"
+        et_dir.mkdir()
+        (et_dir / "estimated_ExposureTime_ELSN08886_MF08574_FW1_IM0.txt").write_bytes(
+            b'% Camera model TEL-8050 - lens "MW 25mm" model TEL-8886 - filter wheel position #1\n'
+            b"% column #1: radiometric temperature [oC]\n"
+            b"% column #2: estimated exposure time to achieve 10-% well filling [\xb5s]\n"
+            b"% column #3: estimated exposure time to achieve 50-% well filling [\xb5s]\n"
+            b"% column #4: estimated exposure time to achieve 90-% well filling [\xb5s]\n"
+            b"0.0;60.0;300.0;540.0\n"
+            b"20.0;40.0;200.0;360.0\n"
+            b"100.0;2.0;10.0;18.0\n"
+        )
+        return tmp_path
+
+    def _wire_active_collection(self, cam, *, col_posix=1625659350, blk_posix=1625659350):
+        def read_reg(addr):
+            if addr == reg.REG_CAL_COLLECTION_COUNT:
+                return 1
+            if addr == reg.REG_CAL_COLLECTION_POSIX:
+                return 1625659350
+            if addr == reg.REG_CAL_COLLECTION_TYPE:
+                return int(reg.CalibrationCollectionType.TELOPS_FIXED)
+            if addr == reg.REG_CAL_BLOCK_COUNT:
+                return 1
+            if addr == reg.REG_CAL_ACTIVE_TYPE:
+                return int(reg.CalibrationCollectionType.TELOPS_FIXED)
+            if addr == reg.REG_CAL_ACTIVE_POSIX:
+                return col_posix
+            if addr == reg.REG_CAL_ACTIVE_BLOCK_POSIX:
+                return blk_posix
+            return 0
+
+        cam._gvcp.read_reg.side_effect = read_reg
+
+    def test_pre_connect_load_resolves_on_connect(self, tmp_path):
+        usb_dir = self._write_usb_dir(tmp_path)
+        cam = Camera(ip="169.254.1.2", local_ip="169.254.1.1")
+        cam.load_calibration_info(str(usb_dir))
+        assert cam._calibration_info == {}
+
+        mock_gvcp = MagicMock()
+        mock_gvcp.control_lost = False
+
+        def read_reg(addr):
+            if addr == reg.REG_CAL_COLLECTION_COUNT:
+                return 1
+            if addr == reg.REG_CAL_COLLECTION_POSIX:
+                return 1625659350
+            if addr == reg.REG_CAL_ACTIVE_POSIX:
+                return 1625659350
+            if addr == reg.REG_CAL_ACTIVE_BLOCK_POSIX:
+                return 1625659350
+            return 0
+
+        mock_gvcp.read_reg.side_effect = read_reg
+        with (
+            patch("pyTelops.camera.GVCPClient", return_value=mock_gvcp),
+            patch("pyTelops.camera.GVSPReceiver", return_value=MagicMock()),
+        ):
+            cam.connect()
+        try:
+            assert 0 in cam._calibration_info
+            assert cam._calibration_info[0]["exposure_range_us"] == (2.0, 540.0)
+            assert cam.integration_time_range() == (2.0, 540.0)
+            assert cam.recommended_integration_time(20.0) == pytest.approx(200.0)
+        finally:
+            cam.disconnect()
+
+    def test_collections_and_active_expose_lightweight_exposure_range(self, tmp_path):
+        usb_dir = self._write_usb_dir(tmp_path)
+        cam = _make_fake_connected_camera()
+        self._wire_active_collection(cam)
+        cam.load_calibration_info(str(usb_dir))
+
+        cols = cam.calibration_collections()
+        assert len(cols) == 1
+        assert cols[0]["exposure_range_us"] == (2.0, 540.0)
+        assert "exposure_curve" not in cols[0]
+
+        active = cam.calibration_active()
+        assert active["exposure_range_us"] == (2.0, 540.0)
+        assert "exposure_curve" not in active
+
+    def test_integration_time_range_and_recommended_interpolation(self, tmp_path):
+        usb_dir = self._write_usb_dir(tmp_path)
+        cam = _make_fake_connected_camera()
+        self._wire_active_collection(cam)
+        cam.load_calibration_info(str(usb_dir))
+
+        assert cam.integration_time_range() == (2.0, 540.0)
+        assert cam.integration_time_range(20.0) == pytest.approx((40.0, 360.0))
+        assert cam.integration_time_range(10.0) == pytest.approx((50.0, 450.0))
+
+        assert cam.recommended_integration_time(10.0, well_fill=10) == pytest.approx(50.0)
+        assert cam.recommended_integration_time(10.0, well_fill=50) == pytest.approx(250.0)
+        assert cam.recommended_integration_time(10.0, well_fill=90) == pytest.approx(450.0)
+
+        # Also works when matched via block_posix only
+        self._wire_active_collection(cam, col_posix=999999999, blk_posix=1625659350)
+        assert cam.recommended_integration_time(20.0, well_fill=50) == pytest.approx(200.0)
+        assert cam.recommended_integration_time(20.0, well_fill=np.int64(50)) == pytest.approx(
+            200.0
+        )
+
+    def test_col_posix_without_curve_falls_through_to_blk_posix_with_curve(self, tmp_path):
+        usb_dir = self._write_usb_dir(tmp_path)
+        cam = _make_fake_connected_camera()
+        self._wire_active_collection(cam, col_posix=1111111111, blk_posix=1625659350)
+        cam.load_calibration_info(str(usb_dir))
+        # Collection 0 matches col_posix=1111111111 with no exposure_curve,
+        # while blk_posix=1625659350 matches the loaded .tsco entry with curve.
+        cam._calibration_info = {0: {"index": 0, "posix": 1111111111}}
+
+        assert cam.integration_time_range(20.0) == pytest.approx((40.0, 360.0))
+        assert cam.recommended_integration_time(20.0, well_fill=50) == pytest.approx(200.0)
+
+    def test_validation_errors_and_missing_curve(self, tmp_path):
+        cam = _make_fake_connected_camera()
+        # No USB info loaded -> returns None
+        assert cam.integration_time_range() is None
+        assert cam.integration_time_range(25.0) is None
+        assert cam.recommended_integration_time(25.0) is None
+
+        # Invalid well_fill or non-finite temp_c still raises ValueError
+        with pytest.raises(ValueError, match="well_fill"):
+            cam.recommended_integration_time(25.0, well_fill=25)
+        with pytest.raises(ValueError, match="well_fill"):
+            cam.recommended_integration_time(25.0, well_fill=50.0)
+        with pytest.raises(ValueError, match="well_fill"):
+            cam.recommended_integration_time(25.0, well_fill=True)
+        with pytest.raises(ValueError, match="finite"):
+            cam.integration_time_range(float("nan"))
+        with pytest.raises(ValueError, match="finite"):
+            cam.recommended_integration_time(float("inf"))
+
+        # Load curve and check out-of-range temp_c raises ValueError with valid bounds
+        usb_dir = self._write_usb_dir(tmp_path)
+        self._wire_active_collection(cam)
+        cam.load_calibration_info(str(usb_dir))
+        with pytest.raises(ValueError, match=r"\[0, 100\]"):
+            cam.integration_time_range(-5.0)
+        with pytest.raises(ValueError, match=r"\[0, 100\]"):
+            cam.recommended_integration_time(150.0)
+
+    def test_integration_time_setter_warns_outside_range(self, tmp_path):
+        usb_dir = self._write_usb_dir(tmp_path)
+        cam = _make_fake_connected_camera()
+        self._wire_active_collection(cam)
+        cam._gvcp.read_float.return_value = 100.0
+        cam.load_calibration_info(str(usb_dir))
+
+        # Inside [2.0, 540.0] -> silent
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            cam.integration_time = 200.0
+        assert [w for w in caught if issubclass(w.category, UserWarning)] == []
+
+        # Above hi -> warns
+        with pytest.warns(UserWarning, match=r"\[2, 540\]"):
+            cam.integration_time = 1000.0
+
+        # Below lo -> warns
+        with pytest.warns(UserWarning, match="recommended_integration_time"):
+            cam.integration_time = 0.5
+
+    def test_integration_time_setter_makes_no_extra_reads_without_cal_info(self):
+        cam = _make_fake_connected_camera()
+        cam._gvcp.read_float.return_value = 100.0
+        cam.integration_time = 2000.0
+        read_addrs = [call.args[0] for call in cam._gvcp.read_reg.call_args_list]
+        assert reg.REG_CAL_ACTIVE_POSIX not in read_addrs
+        assert reg.REG_CAL_ACTIVE_BLOCK_POSIX not in read_addrs

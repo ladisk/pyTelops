@@ -92,7 +92,31 @@ from .header import (  # noqa: E402
     HDR_DATA_EXP,
     HDR_DATA_OFFSET,
     FrameHeader,
+    SpecialPixel,
     parse_header,
+    special_pixel_counts,
+)
+
+# Header calibration modes in which raw pixel values > 65520 (0xFFF0) carry
+# Telops special pixel tags (MAN-00052 rev15 section 9.2). RAW (0 / 255) is
+# excluded because raw ADC counts are uncalibrated.
+_CALIBRATED_HEADER_MODES = frozenset(
+    {
+        int(reg.CalibrationMode.NUC),
+        int(reg.CalibrationMode.RT),
+        int(reg.CalibrationMode.IBR),
+        int(reg.CalibrationMode.IBI),
+    }
+)
+
+# Special pixel tags indicating saturation or out-of-range exposure.
+# Lone BAD_PIXEL or BLANK_IMAGE_TRANSLATION tags do not trigger warnings.
+_EXPOSURE_WARN_TAGS = (
+    SpecialPixel.SATURATED,
+    SpecialPixel.OVER_CAL_RANGE,
+    SpecialPixel.UNDER_CAL_RANGE,
+    SpecialPixel.DIGITAL_SAT_HIGH,
+    SpecialPixel.DIGITAL_SAT_LOW,
 )
 
 # The TS-IR returns this exact value (the raw ADC floor converted to Celsius)
@@ -609,6 +633,7 @@ class Camera:
         # Frame rate read at arming, kept for the too-early MOI warning.
         self._buffer_armed_fps: float = 0.0
         self._calibration_info: dict = {}
+        self._calibration_file_info: dict[int, dict] = {}
         self._calibration_names: dict = {}
         self.last_download_stats = None
         self.recommended_download_kwargs = {}
@@ -819,6 +844,11 @@ class Camera:
             self._gvcp.write_float(reg.REG_FRAME_RATE_MAX_FG, 1e9)
         with suppress(GVCPError):
             self._gvcp.write_reg(reg.REG_TEST_IMAGE_SELECTOR, reg.TestImageSelector.OFF)
+
+        # Resolve USB calibration metadata loaded prior to connect()
+        if self._calibration_file_info:
+            with suppress(GVCPError):
+                self._resolve_calibration_info()
 
     def _needs_ready_wait(self) -> bool:
         """Return True if the camera is not ready, busy, or loading calibration."""
@@ -1270,6 +1300,29 @@ class Camera:
         self._gvcp.write_float(reg.REG_EXPOSURE_TIME, us)
         self._check_ready()
         self._check_fps_clamped(fps_before)
+        if self._calibration_info:
+            exposure_range = None
+            with suppress(Exception):
+                entry = self._active_calibration_entry()
+                if entry is not None:
+                    exposure_range = entry.get("exposure_range_us")
+                    if exposure_range is None and "exposure_curve" in entry:
+                        curve = entry["exposure_curve"]
+                        exposure_range = (
+                            float(curve["t10_us"].min()),
+                            float(curve["t90_us"].max()),
+                        )
+            if exposure_range is not None:
+                lo, hi = exposure_range
+                if us < lo or us > hi:
+                    warnings.warn(
+                        f"integration_time={us:g} us is outside the active calibration's "
+                        f"estimated 10%-90% well-fill range [{lo:g}, {hi:g}] us. "
+                        "Use recommended_integration_time(temp_c) to choose an exposure "
+                        "time for the target scene temperature.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
 
     #: Alias for :attr:`integration_time` (backward-compatible).
     exposure = integration_time
@@ -2179,6 +2232,48 @@ class Camera:
             return arr[:, self.HEADER_ROWS :, :]
         return arr
 
+    def _warn_special_pixels(self, raw: np.ndarray, *, stacklevel: int = 3) -> None:
+        """Warn once when calibrated raw frame(s) contain saturation/range tags.
+
+        Inspects the per-frame Telops header of *raw* (with headers still
+        attached) and emits a single :class:`UserWarning` plus log warning if
+        the frame is in a calibrated mode (NUC, RT, IBR, IBI) and contains any
+        tag in :data:`_EXPOSURE_WARN_TAGS`.
+        """
+        if not isinstance(raw, np.ndarray) or raw.dtype != np.uint16:
+            return
+        if raw.ndim not in (2, 3) or raw.size == 0:
+            return
+        if self.HEADER_ROWS <= 0 or raw.shape[-2] <= self.HEADER_ROWS:
+            return
+
+        hdr_rows = raw[: self.HEADER_ROWS, :] if raw.ndim == 2 else raw[0, : self.HEADER_ROWS, :]
+        if hdr_rows.size * raw.dtype.itemsize < self._HDR_CAL_MODE + 1:
+            return
+        cal_mode = hdr_rows.tobytes()[self._HDR_CAL_MODE]
+        if cal_mode not in _CALIBRATED_HEADER_MODES:
+            return
+
+        counts = special_pixel_counts(raw, has_header=True, header_rows=self.HEADER_ROWS)
+        flagged = {tag: counts[tag] for tag in _EXPOSURE_WARN_TAGS if tag in counts}
+        if not flagged:
+            return
+
+        n_frames = 1 if raw.ndim == 2 else raw.shape[0]
+        total_pixels = n_frames * (raw.shape[-2] - self.HEADER_ROWS) * raw.shape[-1]
+        total_flagged = sum(flagged.values())
+        pct = 100.0 * total_flagged / total_pixels if total_pixels > 0 else 0.0
+        details = ", ".join(f"{tag.name}={n}" for tag, n in flagged.items())
+        scope = f"{n_frames} frame(s)" if raw.ndim == 3 else "frame"
+        msg = (
+            f"Detected special calibration pixels in {scope} "
+            f"({total_flagged}/{total_pixels} pixels, {pct:.2f}%): {details}. "
+            "Check or lower integration_time, or switch to a calibration block "
+            "that covers the scene temperature."
+        )
+        logger.warning(msg)
+        warnings.warn(msg, UserWarning, stacklevel=stacklevel)
+
     def _apply_calibration(self, frame: np.ndarray) -> np.ndarray:
         """Apply per-frame calibration using the embedded Telops header data.
 
@@ -2667,6 +2762,7 @@ class Camera:
                 self.stop_stream()
 
         if frame is not None:
+            self._warn_special_pixels(frame, stacklevel=3)
             if convert:
                 frame = self._apply_calibration(frame)
             elif strip_header:
@@ -2750,6 +2846,7 @@ class Camera:
         if not frames:
             return None
         result = np.stack(frames)
+        self._warn_special_pixels(result, stacklevel=3)
         if convert:
             result = self._apply_calibration(result)
         elif strip_header:
@@ -3434,12 +3531,13 @@ class Camera:
             key = f"{el}_{fw}".upper()
             tsco_by_key.setdefault(key, []).append(info)
 
-        # --- Step 2: Parse estimated_ExposureTimes/*.txt for lens + temp ---
+        # --- Step 2: Parse estimated_ExposureTimes/*.txt for lens + temp + curves ---
         et_dir = os.path.join(path, "estimated_ExposureTimes")
-        lens_info: dict[str, dict] = {}  # key -> {lens_name, fw_pos, temp_min, temp_max}
+        lens_info: dict[str, dict] = {}
+        lens_info_by_el_fw: dict[tuple[str, str], dict] = {}
 
         if os.path.isdir(et_dir):
-            for fname in os.listdir(et_dir):
+            for fname in sorted(os.listdir(et_dir)):
                 if not fname.endswith(".txt"):
                     continue
                 fpath = os.path.join(et_dir, fname)
@@ -3454,20 +3552,44 @@ class Camera:
                     m = re.search(r"filter wheel position #(\d+)", header)
                     fw_pos = int(m.group(1)) if m else None
 
-                    # Get temp range from data rows (first column, semicolon-separated)
+                    # Parse semicolon-delimited data rows:
+                    # 4-column USB format: temp_c;t10_us;t50_us;t90_us
+                    # 2-column mocks: temp_c;exposure_us (keeps temp_range only)
                     lines = [line for line in f if not line.startswith("%") and line.strip()]
-                    temp_min = temp_max = None
-                    if lines:
+                    temp_vals: list[float] = []
+                    curve_rows: list[tuple[float, float, float, float]] = []
+                    for line in lines:
+                        cols = [c.strip() for c in line.split(";")]
                         try:
-                            temp_min = float(lines[0].split(";")[0])
-                            temp_max = float(lines[-1].split(";")[0])
+                            temp_c = float(cols[0])
                         except (ValueError, IndexError):
-                            pass
+                            continue
+                        temp_vals.append(temp_c)
+                        if len(cols) >= 4:
+                            with suppress(ValueError):
+                                curve_rows.append(
+                                    (temp_c, float(cols[1]), float(cols[2]), float(cols[3]))
+                                )
 
-                # Extract EL/FW from exposure filename for matching
+                    temp_min = min(temp_vals) if temp_vals else None
+                    temp_max = max(temp_vals) if temp_vals else None
+                    exposure_curve: dict[str, np.ndarray] | None = None
+                    if curve_rows:
+                        arr = np.asarray(curve_rows, dtype=np.float64)
+                        order = np.argsort(arr[:, 0], kind="mergesort")
+                        arr = arr[order]
+                        exposure_curve = {
+                            "temp_c": arr[:, 0],
+                            "t10_us": arr[:, 1],
+                            "t50_us": arr[:, 2],
+                            "t90_us": arr[:, 3],
+                        }
+
+                # Extract EL/MF/FW from exposure filename for matching
                 # Exposure files use "ELSN08887" while .tsco uses "EL08887"
                 eparts = fname[:-4].split("_")
                 el_et = ""
+                mf_et = ""
                 fw_et = ""
                 for p in eparts:
                     pu = p.upper()
@@ -3475,6 +3597,8 @@ class Camera:
                         el_et = "EL" + p[4:]  # normalize ELSN -> EL
                     elif pu.startswith("EL"):
                         el_et = p
+                    elif pu.startswith("MF"):
+                        mf_et = p
                     elif pu.startswith("FW"):
                         # Exposure files are 1-indexed (FW1-FW4),
                         # .tsco files are 0-indexed (FW0-FW3)
@@ -3484,51 +3608,48 @@ class Camera:
                         except ValueError:
                             fw_et = p
 
-                key = f"{el_et}_{fw_et}".upper()
-                lens_info[key] = {
+                record: dict = {
                     "lens": lens_name,
                     "fw_pos": fw_pos,
                     "temp_min": temp_min,
                     "temp_max": temp_max,
                 }
+                if exposure_curve is not None:
+                    record["exposure_curve"] = exposure_curve
+
+                key = f"{el_et}_{mf_et}_{fw_et}".upper() if mf_et else f"{el_et}_{fw_et}".upper()
+                lens_info[key] = record
+                lens_info_by_el_fw[(el_et.upper(), fw_et.upper())] = record
 
         # --- Step 3: Merge lens info into tsco records ---
-        for key, info_list in tsco_by_key.items():
-            li = lens_info.get(key)
+        # Prefer exact (EL, MF, FW) match, falling back to (EL, FW).
+        for info in tsco_by_posix.values():
+            el = info.get("el", "").upper()
+            mf = info.get("mf", "").upper()
+            fw = info.get("fw", "").upper()
+            li = lens_info.get(f"{el}_{mf}_{fw}") if mf else None
+            if li is None:
+                li = lens_info_by_el_fw.get((el, fw))
             if li is None:
                 continue
-            for info in info_list:
-                info["lens"] = li["lens"]
-                if li["temp_min"] is not None:
-                    info["temp_range"] = (li["temp_min"], li["temp_max"])
+            info["lens"] = li["lens"]
+            if li["temp_min"] is not None:
+                info["temp_range"] = (li["temp_min"], li["temp_max"])
+            if "exposure_curve" in li:
+                curve = li["exposure_curve"]
+                info["exposure_curve"] = curve
+                info["exposure_range_us"] = (
+                    float(curve["t10_us"].min()),
+                    float(curve["t90_us"].max()),
+                )
 
-        # --- Step 4: Map POSIX timestamps to camera collection indices ---
-        # Read collection count and timestamps from camera if connected,
-        # otherwise store the file-based info for later matching.
+        # --- Step 4: Store file-based info and map to camera indices if connected ---
+        self._calibration_file_info = tsco_by_posix
+        self._calibration_lens_info = lens_info
+        self._calibration_tsco_by_key = tsco_by_key
+
         if self._connected:
-            n_collections = self._gvcp.read_reg(reg.REG_CAL_COLLECTION_COUNT)
-            cal_info = {}
-            for i in range(n_collections):
-                self._gvcp.write_reg(reg.REG_CAL_COLLECTION_SELECTOR, i)
-                posix_ts = self._gvcp.read_reg(reg.REG_CAL_COLLECTION_POSIX)
-                entry = {"index": i, "posix": posix_ts}
-
-                # Match by POSIX timestamp
-                tsco = tsco_by_posix.get(posix_ts)
-                if tsco:
-                    entry["lens"] = tsco.get("lens")
-                    entry["fw_pos"] = tsco.get("fw_pos")
-                    entry["temp_range"] = tsco.get("temp_range")
-                    entry["filename"] = tsco.get("filename")
-
-                cal_info[i] = entry
-
-            self._calibration_info = cal_info
-        else:
-            # Store raw file info; will be matched when camera connects
-            self._calibration_file_info = tsco_by_posix
-            self._calibration_lens_info = lens_info
-            self._calibration_tsco_by_key = tsco_by_key
+            self._resolve_calibration_info()
 
         logger.info(
             "Loaded calibration info: %d .tsco files, %d exposure time files from %s",
@@ -3536,6 +3657,168 @@ class Camera:
             len(lens_info),
             path,
         )
+
+    def _resolve_calibration_info(self) -> None:
+        """Map loaded USB calibration files to camera collection indices."""
+        if not self._connected:
+            return
+        if not self._calibration_file_info:
+            self._calibration_info = {}
+            return
+
+        n_collections = self._gvcp.read_reg(reg.REG_CAL_COLLECTION_COUNT)
+        cal_info: dict[int, dict] = {}
+        for i in range(n_collections):
+            self._gvcp.write_reg(reg.REG_CAL_COLLECTION_SELECTOR, i)
+            posix_ts = self._gvcp.read_reg(reg.REG_CAL_COLLECTION_POSIX)
+            entry: dict = {"index": i, "posix": posix_ts}
+
+            tsco = self._calibration_file_info.get(posix_ts)
+            if tsco:
+                entry["lens"] = tsco.get("lens")
+                entry["fw_pos"] = tsco.get("fw_pos")
+                entry["temp_range"] = tsco.get("temp_range")
+                entry["filename"] = tsco.get("filename")
+                if "exposure_curve" in tsco:
+                    entry["exposure_curve"] = tsco["exposure_curve"]
+                if "exposure_range_us" in tsco:
+                    entry["exposure_range_us"] = tsco["exposure_range_us"]
+
+            cal_info[i] = entry
+
+        self._calibration_info = cal_info
+
+    def _active_calibration_entry(self) -> dict | None:
+        """Return the loaded metadata dict for the active calibration, or None."""
+        if not self._calibration_info and not self._calibration_file_info:
+            return None
+        col_posix = self._gvcp.read_reg(reg.REG_CAL_ACTIVE_POSIX)
+        blk_posix = self._gvcp.read_reg(reg.REG_CAL_ACTIVE_BLOCK_POSIX)
+        fallback: dict | None = None
+        for posix in (col_posix, blk_posix):
+            if not posix:
+                continue
+            candidates = [
+                info for info in self._calibration_info.values() if info.get("posix") == posix
+            ]
+            if posix in self._calibration_file_info:
+                candidates.append(self._calibration_file_info[posix])
+            for entry in candidates:
+                if "exposure_curve" in entry:
+                    return entry
+                if fallback is None:
+                    fallback = entry
+        return fallback
+
+    def integration_time_range(self, temp_c: float | None = None) -> tuple[float, float] | None:
+        """Return the estimated 10% to 90% well-fill exposure range for the active calibration.
+
+        Uses the ``estimated_ExposureTimes`` curves loaded by
+        :meth:`load_calibration_info`.
+
+        Parameters
+        ----------
+        temp_c : float or None, optional
+            Target scene temperature in degrees Celsius. When ``None``
+            (default), returns the overall ``(min_t10, max_t90)`` span across
+            the active calibration's temperature range. When provided,
+            linearly interpolates ``(t10_us, t90_us)`` at *temp_c*.
+
+        Returns
+        -------
+        tuple of (float, float) or None
+            ``(min_us, max_us)`` in microseconds, or ``None`` if no exposure
+            curve is loaded for the active calibration.
+
+        Raises
+        ------
+        RuntimeError
+            If the camera is not connected.
+        ValueError
+            If *temp_c* is non-finite or outside the active calibration's
+            calibrated temperature range.
+        """
+        self._check_connected()
+        temp_f: float | None = None
+        if temp_c is not None:
+            if isinstance(temp_c, bool):
+                raise ValueError(f"temp_c must be a finite number, got {temp_c!r}")
+            temp_f = float(temp_c)
+            if not np.isfinite(temp_f):
+                raise ValueError(f"temp_c must be finite, got {temp_c!r}")
+
+        entry = self._active_calibration_entry()
+        if entry is None or "exposure_curve" not in entry:
+            return None
+        curve = entry["exposure_curve"]
+        if temp_f is None:
+            return (float(curve["t10_us"].min()), float(curve["t90_us"].max()))
+
+        temps = curve["temp_c"]
+        t_min, t_max = float(temps[0]), float(temps[-1])
+        if not (t_min <= temp_f <= t_max):
+            raise ValueError(
+                f"temp_c={temp_f:g} C is outside the active calibration's "
+                f"temperature range [{t_min:g}, {t_max:g}] C."
+            )
+        t10 = float(np.interp(temp_f, temps, curve["t10_us"]))
+        t90 = float(np.interp(temp_f, temps, curve["t90_us"]))
+        return (t10, t90)
+
+    def recommended_integration_time(self, temp_c: float, well_fill: int = 50) -> float | None:
+        """Return the estimated exposure time in microseconds for a target temperature.
+
+        Linearly interpolates the active calibration's USB exposure curve loaded
+        by :meth:`load_calibration_info`.
+
+        Parameters
+        ----------
+        temp_c : float
+            Target scene temperature in degrees Celsius. Must lie within the
+            active calibration's temperature range.
+        well_fill : int, optional
+            Target detector well fill percentage: ``10``, ``50`` (default), or
+            ``90``.
+
+        Returns
+        -------
+        float or None
+            Estimated integration time in microseconds, or ``None`` if no
+            exposure curve is loaded for the active calibration.
+
+        Raises
+        ------
+        RuntimeError
+            If the camera is not connected.
+        ValueError
+            If *well_fill* is not one of ``(10, 50, 90)``, or if *temp_c* is
+            non-finite or outside the active calibration's temperature range.
+        """
+        self._check_connected()
+        if (
+            isinstance(well_fill, bool)
+            or not isinstance(well_fill, (int, np.integer))
+            or int(well_fill) not in (10, 50, 90)
+        ):
+            raise ValueError(f"well_fill must be 10, 50, or 90, got {well_fill!r}")
+        if isinstance(temp_c, bool):
+            raise ValueError(f"temp_c must be a finite number, got {temp_c!r}")
+        temp_f = float(temp_c)
+        if not np.isfinite(temp_f):
+            raise ValueError(f"temp_c must be finite, got {temp_c!r}")
+
+        entry = self._active_calibration_entry()
+        if entry is None or "exposure_curve" not in entry:
+            return None
+        curve = entry["exposure_curve"]
+        temps = curve["temp_c"]
+        t_min, t_max = float(temps[0]), float(temps[-1])
+        if not (t_min <= temp_f <= t_max):
+            raise ValueError(
+                f"temp_c={temp_f:g} C is outside the active calibration's "
+                f"temperature range [{t_min:g}, {t_max:g}] C."
+            )
+        return float(np.interp(temp_f, temps, curve[f"t{int(well_fill)}_us"]))
 
     def calibration_collections(self) -> list[dict]:
         """List all calibration collections stored on the camera.
@@ -3572,6 +3855,10 @@ class Camera:
                 0-based filter-wheel position.
             ``"temp_range"`` (tuple[float, float])
                 ``(temp_min, temp_max)`` in degrees Celsius.
+            ``"exposure_range_us"`` (tuple[float, float])
+                ``(min_t10_us, max_t90_us)`` estimated 10% to 90% well-fill
+                exposure span in microseconds, when a 4-column exposure curve
+                was loaded.
 
             Optional key (present when :attr:`calibration_names` includes
             this index):
@@ -3617,6 +3904,8 @@ class Camera:
                     entry["fw_position"] = ci["fw_pos"]
                 if ci.get("temp_range"):
                     entry["temp_range"] = ci["temp_range"]
+                if ci.get("exposure_range_us"):
+                    entry["exposure_range_us"] = ci["exposure_range_us"]
 
             # Add manual name if set
             if i in self._calibration_names:
@@ -3811,6 +4100,9 @@ class Camera:
             result["fw_position"] = fw_pos
         if temp_range:
             result["temp_range"] = temp_range
+        exposure_range = ci.get("exposure_range_us")
+        if exposure_range:
+            result["exposure_range_us"] = exposure_range
 
         # Add manual name if set
         if index in self._calibration_names:
@@ -3873,6 +4165,10 @@ class Camera:
                 0-based filter-wheel position.
             ``"temp_range"`` (tuple[float, float])
                 ``(temp_min, temp_max)`` in degrees Celsius.
+            ``"exposure_range_us"`` (tuple[float, float])
+                ``(min_t10_us, max_t90_us)`` estimated 10% to 90% well-fill
+                exposure span in microseconds, when a 4-column exposure curve
+                was loaded.
             ``"name"`` (str)
                 Manually assigned name from :attr:`calibration_names`.
 
@@ -3911,13 +4207,19 @@ class Camera:
 
         # Match active collection to calibration info
         if self._calibration_info:
-            active_posix = result.get("collection_posix")
-            for idx, info in self._calibration_info.items():
-                if info.get("posix") == active_posix:
-                    result["index"] = idx
-                    result["lens"] = info.get("lens")
-                    result["fw_position"] = info.get("fw_pos")
-                    result["temp_range"] = info.get("temp_range")
+            for active_posix in (result.get("collection_posix"), result.get("block_posix")):
+                if not active_posix:
+                    continue
+                for idx, info in self._calibration_info.items():
+                    if info.get("posix") == active_posix:
+                        result["index"] = idx
+                        result["lens"] = info.get("lens")
+                        result["fw_position"] = info.get("fw_pos")
+                        result["temp_range"] = info.get("temp_range")
+                        if info.get("exposure_range_us"):
+                            result["exposure_range_us"] = info["exposure_range_us"]
+                        break
+                if "index" in result:
                     break
 
         # Manual names
@@ -5453,6 +5755,7 @@ class Camera:
         # Assemble in frame order. Under drops + recovery, arrival order is not
         # frame order, so order by position.
         result = np.stack([by_pos[k][0] for k in sorted(by_pos)])
+        self._warn_special_pixels(result, stacklevel=3)
         # Parse before calibration and stripping: the headers live in the rows
         # both of those remove. Index i stays frame i of the returned array.
         headers = _parse_download_headers(result) if return_headers else None
