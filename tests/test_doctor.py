@@ -413,12 +413,20 @@ class TestProbe:
         return res, ctx, client, cls
 
     def test_idle_ok_read_only_never_writes(self):
-        res, ctx, client, _ = self.probe(IDLE)
+        v = {
+            **IDLE,
+            reg.REG_MEMORY_BUFFER_MODE: reg.MemoryBufferMode.ON,
+            reg.REG_MEMORY_BUFFER_STATUS: reg.MemoryBufferStatus.HOLDING,
+            reg.REG_MEMORY_BUFFER_DOWNLOAD_MODE: reg.MemoryBufferDownloadMode.OFF,
+        }
+        res, ctx, client, _ = self.probe(v)
         assert res["status"] == "ok"
         client.connect.assert_called_once_with(control=False)
         client.disconnect.assert_called_once()
         client.write_reg.assert_not_called()
         assert ctx["ready"] is True and ctx["acquiring"] is False
+        assert ctx["regs"]["buffer_status"] == reg.MemoryBufferStatus.HOLDING
+        assert ctx["regs"]["buffer_download"] == reg.MemoryBufferDownloadMode.OFF
 
     def test_acquiring_foreign_dest_warns(self):
         v = {
@@ -468,7 +476,7 @@ class TestProbe:
 class FakeCam:
     """Camera double with a scripted frame sequence."""
 
-    def __init__(self, infos, connect_exc=None):
+    def __init__(self, infos, connect_exc=None, buffer_status=reg.MemoryBufferStatus.IDLE):
         self.infos = list(infos)
         self.connect_exc = connect_exc
         self._gvcp = MagicMock()
@@ -484,6 +492,7 @@ class FakeCam:
         self.disconnect = MagicMock()
         self.acquisition_start = MagicMock()
         self.acquisition_stop = MagicMock()
+        self.buffer_status = MagicMock(return_value=buffer_status)
 
     def connect(self, timeout, cooling_timeout):
         if self.connect_exc:
@@ -510,9 +519,125 @@ class TestStream:
         res, _ = stream(FakeCam([]), {"trigger": 1})
         assert res["status"] == "skip" and "trigger" in res["detail"]
 
-    def test_skip_buffer(self):
-        res, _ = stream(FakeCam([]), {"buffer": 1})
-        assert res["status"] == "skip" and "buffer" in res["detail"]
+    @pytest.mark.parametrize(
+        "probe_status",
+        [
+            reg.MemoryBufferStatus.DEACTIVATED,
+            reg.MemoryBufferStatus.IDLE,
+            reg.MemoryBufferStatus.HOLDING,
+        ],
+    )
+    def test_buffer_on_idle_or_holding_runs_without_touching_buffer_mode(self, probe_status):
+        cam = FakeCam(frames(range(1, 6)), buffer_status=probe_status)
+        regs = {
+            "trigger": 0,
+            "buffer": int(reg.MemoryBufferMode.ON),
+            "buffer_status": int(probe_status),
+            "buffer_download": int(reg.MemoryBufferDownloadMode.OFF),
+        }
+        res, _ = stream(cam, regs)
+        assert res["status"] == "ok" and "5/5" in res["detail"]
+        cam.buffer_status.assert_called_once()
+        written_addrs = [call.args[0] for call in cam._gvcp.write_reg.call_args_list]
+        assert reg.REG_MEMORY_BUFFER_MODE not in written_addrs
+
+    @pytest.mark.parametrize(
+        "download_mode",
+        [reg.MemoryBufferDownloadMode.SEQUENCE, reg.MemoryBufferDownloadMode.IMAGE],
+    )
+    def test_buffer_download_mode_warns(self, download_mode):
+        cam = FakeCam([])
+        res, _ = stream(cam, {"buffer": 1, "buffer_download": int(download_mode)})
+        assert res["status"] == "warn"
+        assert "download mode" in res["detail"]
+        assert res["fix"]
+        assert doctor.exit_code([res]) == 1
+        assert doctor.report_dict([res], {})["problems"] == [res]
+        cam.acquisition_start.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "busy_status",
+        [
+            reg.MemoryBufferStatus.RECORDING,
+            reg.MemoryBufferStatus.UPDATING,
+            reg.MemoryBufferStatus.TRANSMITTING,
+            reg.MemoryBufferStatus.DEFRAGGING,
+        ],
+    )
+    def test_buffer_busy_in_probe_warns(self, busy_status):
+        cam = FakeCam([])
+        res, _ = stream(
+            cam,
+            {"buffer": 1, "buffer_status": int(busy_status), "buffer_download": 0},
+        )
+        assert res["status"] == "warn"
+        assert busy_status.name in res["detail"]
+        assert res["fix"]
+        assert doctor.exit_code([res]) == 1
+        cam.acquisition_start.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "busy_status",
+        [
+            reg.MemoryBufferStatus.RECORDING,
+            reg.MemoryBufferStatus.UPDATING,
+            reg.MemoryBufferStatus.TRANSMITTING,
+            reg.MemoryBufferStatus.DEFRAGGING,
+        ],
+    )
+    def test_buffer_busy_after_refresh_warns_before_acquisition(self, busy_status):
+        cam = FakeCam(frames(range(1, 6)), buffer_status=busy_status)
+        regs = {
+            "trigger": 0,
+            "buffer": 1,
+            "buffer_status": int(reg.MemoryBufferStatus.IDLE),
+            "buffer_download": 0,
+        }
+        res, _ = stream(cam, regs)
+        assert res["status"] == "warn"
+        assert busy_status.name in res["detail"]
+        assert res["fix"]
+        assert doctor.exit_code([res]) == 1
+        cam.buffer_status.assert_called_once()
+        cam.acquisition_start.assert_not_called()
+        cam.acquisition_stop.assert_not_called()
+        cam.disconnect.assert_called_once()
+
+    def test_buffer_acquiring_in_probe_warns_without_connecting(self):
+        ctx = {
+            "ip": "169.254.1.1",
+            "interface_ip": "169.254.1.2",
+            "regs": {
+                "trigger": 0,
+                "buffer": 1,
+                "buffer_status": int(reg.MemoryBufferStatus.IDLE),
+                "buffer_download": 0,
+                "tdc": reg.TDC_ACQUISITION_STARTED,
+            },
+        }
+        with patch.object(doctor, "Camera") as cls:
+            res = doctor.check_stream(ctx, 5)
+        assert res["status"] == "warn"
+        assert "acquisition is running" in res["detail"]
+        assert res["fix"]
+        assert doctor.exit_code([res]) == 1
+        cls.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "exc",
+        [GVCPError("transient"), ValueError("99 is not a valid MemoryBufferStatus")],
+    )
+    def test_buffer_refresh_error_does_not_crash(self, exc):
+        cam = FakeCam(frames(range(1, 6)))
+        cam.buffer_status.side_effect = exc
+        regs = {
+            "trigger": 0,
+            "buffer": 1,
+            "buffer_status": int(reg.MemoryBufferStatus.HOLDING),
+            "buffer_download": 0,
+        }
+        res, _ = stream(cam, regs)
+        assert res["status"] == "ok" and "5/5" in res["detail"]
 
     def test_skip_without_probe(self):
         assert doctor.check_stream({"ip": "1.2.3.4"})["status"] == "skip"
