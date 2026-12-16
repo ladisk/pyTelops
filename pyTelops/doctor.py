@@ -47,6 +47,20 @@ _DEFAULTS_NOTE = (
     "connect applied pyTelops defaults (bad-pixel replacement on, fixed frame-rate mode)"
 )
 
+_BUFFER_BUSY_STATUSES = frozenset(
+    {
+        reg.MemoryBufferStatus.RECORDING,
+        reg.MemoryBufferStatus.UPDATING,
+        reg.MemoryBufferStatus.TRANSMITTING,
+        reg.MemoryBufferStatus.DEFRAGGING,
+    }
+)
+
+_BUFFER_BUSY_FIX = (
+    "wait for the memory buffer operation to finish, or stop/clear the buffer "
+    "before running doctor --stream"
+)
+
 
 def _chk(name, status, detail="", fix=""):
     return {"name": name, "status": status, "detail": detail, "fix": fix}
@@ -312,6 +326,8 @@ def check_probe(ctx, stream_requested=False):
             ("ccp", REG_CCP),
             ("trigger", reg.REG_TRIGGER_MODE),
             ("buffer", reg.REG_MEMORY_BUFFER_MODE),
+            ("buffer_status", reg.REG_MEMORY_BUFFER_STATUS),
+            ("buffer_download", reg.REG_MEMORY_BUFFER_DOWNLOAD_MODE),
         ):
             try:
                 regs[key] = client.read_reg(addr)
@@ -368,11 +384,37 @@ def check_stream(ctx, frames=20):
         return _chk("stream", "skip", "probe did not read the camera")
     if regs.get("trigger"):
         return _chk("stream", "skip", "trigger mode is on; free-run test not possible")
-    if regs.get("buffer"):
-        return _chk("stream", "skip", "memory buffer mode is not off")
+    download_mode = regs.get("buffer_download")
+    if download_mode:
+        try:
+            mode_name = reg.MemoryBufferDownloadMode(download_mode).name
+        except ValueError:
+            mode_name = str(download_mode)
+        return _chk(
+            "stream",
+            "warn",
+            f"memory buffer download mode is active ({mode_name})",
+            "wait for the buffer download to finish or set REG_MEMORY_BUFFER_DOWNLOAD_MODE to OFF",
+        )
+    buf_status = regs.get("buffer_status")
+    if buf_status in _BUFFER_BUSY_STATUSES:
+        return _chk(
+            "stream",
+            "warn",
+            f"memory buffer is busy ({reg.MemoryBufferStatus(buf_status).name})",
+            _BUFFER_BUSY_FIX,
+        )
+    if regs.get("buffer") and ((regs.get("tdc") or 0) & reg.TDC_ACQUISITION_STARTED):
+        return _chk(
+            "stream",
+            "warn",
+            "memory buffer mode is on and acquisition is running",
+            _BUFFER_BUSY_FIX,
+        )
 
     cam = Camera(ip=ctx["ip"], local_ip=ctx.get("interface_ip") or None)
     saved = {}
+    started = False
     received = incomplete = dropped = 0
     stamps = []
     try:
@@ -390,6 +432,18 @@ def check_stream(ctx, frames=20):
                     "close the other application and run doctor again",
                 )
             raise
+        if regs.get("buffer"):
+            try:
+                refreshed = cam.buffer_status()
+            except (GVCPError, ValueError):
+                refreshed = None
+            if refreshed in _BUFFER_BUSY_STATUSES:
+                return _chk(
+                    "stream",
+                    "warn",
+                    f"memory buffer is busy ({reg.MemoryBufferStatus(refreshed).name})",
+                    _BUFFER_BUSY_FIX,
+                )
         with contextlib.suppress(Exception):
             ctx["temperature_c"] = cam.sensor_temperature("sensor")
         saved = {
@@ -401,6 +455,7 @@ def check_stream(ctx, frames=20):
         except Exception:  # noqa: BLE001
             rate = 0.0
         timeout = max(2.0, 3.0 / rate) if rate > 0 else 2.0
+        started = True
         cam.acquisition_start()
         prev = None
         for i in range(frames):
@@ -422,8 +477,9 @@ def check_stream(ctx, frames=20):
     except Exception as e:  # noqa: BLE001
         return _chk("stream", "fail", f"{type(e).__name__}: {e}")
     finally:
-        with contextlib.suppress(Exception):
-            cam.acquisition_stop()
+        if started:
+            with contextlib.suppress(Exception):
+                cam.acquisition_stop()
         for addr, value in saved.items():
             with contextlib.suppress(Exception):
                 cam._gvcp.write_reg(addr, value)
