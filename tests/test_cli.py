@@ -178,3 +178,66 @@ class TestMcpCommand:
         monkeypatch.setitem(sys.modules, missing, None)
         assert main(["mcp"]) == 1
         assert "pyTelops[mcp]" in capsys.readouterr().err
+
+
+class TestLiveReferenceCLI:
+    """CLI parsing, forwarding, and fail-fast validation for live reference overlay."""
+
+    def test_forwards_reference_boxes_and_edge_percentile(self, tmp_path):
+        import numpy as np
+
+        ref_arr = np.arange(16 * 20, dtype=np.uint16).reshape(16, 20)
+        ref_path = tmp_path / "ref.npy"
+        np.save(ref_path, ref_arr)
+
+        mock_cam = MagicMock()
+        with patch("pyTelops.camera.Camera") as cls:
+            cls.return_value.__enter__ = MagicMock(return_value=mock_cam)
+            cls.return_value.__exit__ = MagicMock(return_value=False)
+            rc = main(
+                [
+                    "live",
+                    "--reference",
+                    str(ref_path),
+                    "--box",
+                    "2,10,4,16",
+                    "--box",
+                    "10,15,0,8",
+                    "--edge-percentile",
+                    "95.0",
+                ]
+            )
+
+        assert rc == 0
+        mock_cam.live_view.assert_called_once()
+        kwargs = mock_cam.live_view.call_args.kwargs
+        assert kwargs["boxes"] == [(2, 10, 4, 16), (10, 15, 0, 8)]
+        assert kwargs["edge_percentile"] == 95.0
+        assert isinstance(kwargs["reference"], np.ndarray)
+        assert kwargs["reference"].dtype == np.float32
+        np.testing.assert_array_equal(kwargs["reference"], ref_arr.astype(np.float32))
+
+    def test_invalid_box_fails_fast_before_camera(self):
+        with (
+            patch("pyTelops.camera.Camera") as cls,
+            pytest.raises(ValueError, match="Invalid box"),
+        ):
+            main(["live", "--box", "20,10,0,5"])
+        cls.assert_not_called()
+
+    def test_missing_reference_fails_fast_before_camera(self, tmp_path):
+        missing = tmp_path / "does_not_exist.npy"
+        with (
+            patch("pyTelops.camera.Camera") as cls,
+            pytest.raises(FileNotFoundError),
+        ):
+            main(["live", "--reference", str(missing)])
+        cls.assert_not_called()
+
+    def test_invalid_edge_percentile_fails_fast_before_camera(self):
+        with (
+            patch("pyTelops.camera.Camera") as cls,
+            pytest.raises(ValueError, match="edge_percentile"),
+        ):
+            main(["live", "--edge-percentile", "100"])
+        cls.assert_not_called()

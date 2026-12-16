@@ -4,6 +4,11 @@ Changelog
 Version 0.3.2
 -------------
 
+- **Added:** reference overlay in the live viewer (``pytelops live --reference
+  --box --edge-percentile``, ``cam.live_view(reference=..., boxes=...,
+  edge_percentile=...)``) to align a remounted camera to a prior frame or stack
+  with magenta reference edges, optional ROI boxes, and a ``Ref`` toggle / ``r``
+  hotkey (issue #57).
 - **Added:** focus assist in the live viewer (``pytelops live``,
   ``cam.live_view()``): a sharpness score for the full frame or a focus box,
   focus peaking, and a zoom loupe around the cursor.
