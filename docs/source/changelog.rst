@@ -9,7 +9,10 @@ Version 0.3.2
   ``UserWarning`` / log warnings in ``grab()``, ``acquire()``, and
   ``buffer_download()`` when calibrated frames contain saturation or
   out-of-range tags (such as ``SATURATED=65535``, ``OVER_CAL_RANGE=65533``,
-  ``UNDER_CAL_RANGE=65532``), including with ``convert=False`` (issue #47).
+  ``UNDER_CAL_RANGE=65532``), including with ``convert=False``; converted
+  float32 frames now map special pixels (``>= 65521``) to ``NaN`` instead of
+  bogus scaled temperatures, with NaN-safe live view rendering and focus
+  helpers (issues #47, #65).
 - **Added:** USB exposure-curve parsing in ``load_calibration_info()`` (with
   ``(EL, MF, FW)`` matching and pre-connect resolution in ``connect()``),
   ``exposure_range_us`` metadata on ``calibration_collections()`` and

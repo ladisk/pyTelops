@@ -91,6 +91,7 @@ from .header import (  # noqa: E402
     HDR_CAL_MODE,
     HDR_DATA_EXP,
     HDR_DATA_OFFSET,
+    SPECIAL_PIXEL_MIN,
     FrameHeader,
     SpecialPixel,
     parse_header,
@@ -2283,8 +2284,12 @@ class Camera:
             physical = pixel * 2**DataExp + DataOffset
             # RT mode only: physical -= 273.15  (Kelvin to Celsius)
 
-        For NUC/RAW frames ``DataExp`` and ``DataOffset`` are both zero, so
-        the function strips headers and returns without arithmetic conversion.
+        In calibrated modes (``NUC``, ``RT``, ``IBR``, ``IBI``), raw uint16
+        pixels at or above :data:`~pyTelops.header.SPECIAL_PIXEL_MIN` (65521,
+        Telops saturation, out-of-range, and bad-pixel tags) are mapped to
+        ``NaN`` in the converted float32 output instead of bogus scaled values.
+        For NUC/RAW frames where ``DataExp`` and ``DataOffset`` are both zero,
+        the function strips headers and returns the unmodified uint16 array.
 
         Parameters
         ----------
@@ -2295,8 +2300,9 @@ class Camera:
         Returns
         -------
         numpy.ndarray
-            float32 array with header rows stripped. Returns the unmodified
-            uint16 sub-array (header stripped) when no calibration is needed.
+            float32 array with header rows stripped (special pixel tags mapped
+            to ``NaN``). Returns the unmodified uint16 sub-array (header
+            stripped) when no calibration is needed.
         """
         if frame.ndim == 2:
             header_bytes = frame[: self.HEADER_ROWS, :].tobytes()
@@ -2311,12 +2317,20 @@ class Camera:
             if data_exp == 0 and data_offset == 0:
                 return frame[self.HEADER_ROWS :, :]  # strip headers, no conversion
 
-            data = frame[self.HEADER_ROWS :, :].astype(np.float32)
+            pixels = frame[self.HEADER_ROWS :, :]
+            data = pixels.astype(np.float32)
             data = data * (2.0**data_exp) + data_offset
 
             # RT mode: convert Kelvin to Celsius
             if cal_mode == 2:  # RT
                 data -= 273.15
+
+            if (
+                cal_mode in _CALIBRATED_HEADER_MODES
+                and pixels.size > 0
+                and int(pixels.max()) >= SPECIAL_PIXEL_MIN
+            ):
+                data[pixels >= SPECIAL_PIXEL_MIN] = np.nan
 
             return data
 
@@ -2686,8 +2700,10 @@ class Camera:
             header removal.
         convert : bool, optional
             Apply per-frame calibration. In RT mode this yields float32
-            degrees Celsius. Set ``False`` for raw uint16 counts.
-            Default ``True``.
+            degrees Celsius, with Telops special pixel tags (``>= 65521``,
+            such as saturated, out-of-range, or bad pixels) mapped to ``NaN``.
+            Set ``False`` for raw uint16 counts (preserving special pixel tag
+            values). Default ``True``.
 
         Returns
         -------
@@ -2791,8 +2807,10 @@ class Camera:
             header removal.
         convert : bool, optional
             Apply per-frame calibration. In RT mode this yields float32
-            degrees Celsius. Set ``False`` for raw uint16 counts.
-            Default ``True``.
+            degrees Celsius, with Telops special pixel tags (``>= 65521``,
+            such as saturated, out-of-range, or bad pixels) mapped to ``NaN``.
+            Set ``False`` for raw uint16 counts (preserving special pixel tag
+            values). Default ``True``.
 
         Returns
         -------
@@ -5346,7 +5364,9 @@ class Camera:
             implicit in the calibration path).
         convert : bool, optional
             Apply calibration (strip headers and convert to Celsius in RT
-            mode).  Default ``True``.
+            mode, mapping Telops special pixel tags ``>= 65521`` such as
+            saturated, out-of-range, or bad pixels to ``NaN``). Set ``False``
+            for raw uint16 counts. Default ``True``.
         verbose : bool, optional
             Show a ``tqdm`` progress bar and log a transfer summary.
             Default ``True``.

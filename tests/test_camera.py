@@ -2736,6 +2736,16 @@ class TestSpecialPixelWarnings:
         assert out is not None
         assert f"{tag.name}=2" in caplog.text
         assert "integration_time" in caplog.text
+        if convert:
+            assert out.dtype == np.float32
+            assert np.isnan(out[0, 0])
+            assert np.isnan(out[0, 1])
+            assert out[0, 2] == pytest.approx(29.0, abs=0.1)
+        else:
+            assert out.dtype == np.uint16
+            assert out[0, 0] == int(tag)
+            assert out[0, 1] == int(tag)
+            assert out[0, 2] == 7424
 
     @pytest.mark.parametrize(
         "cal_mode", [int(reg.CalibrationMode.RAW), int(reg.CalibrationMode.RAW0)]
@@ -2761,8 +2771,12 @@ class TestSpecialPixelWarnings:
 
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            cam.grab(convert=True)
+            out = cam.grab(convert=True)
         assert [w for w in caught if issubclass(w.category, UserWarning)] == []
+        assert out is not None
+        assert out.dtype == np.float32
+        assert np.isnan(out[0, 0])
+        assert out[0, 1] == pytest.approx(29.0, abs=0.1)
 
     def test_clean_rt_frame_with_ffff_in_header_does_not_warn(self):
         cam = _make_fake_connected_camera()
@@ -2819,6 +2833,79 @@ class TestSpecialPixelWarnings:
         user_warnings = [w for w in caught if issubclass(w.category, UserWarning)]
         assert len(user_warnings) == 1
         assert "OVER_CAL_RANGE=3" in str(user_warnings[0].message)
+        if convert:
+            assert data.dtype == np.float32
+            assert np.all(np.isnan(data[:, 0, 0]))
+            assert np.all(np.isfinite(data[:, 0, 1:]))
+        else:
+            assert data.dtype == np.uint16
+            assert np.all(data[:, 0, 0] == int(SpecialPixel.OVER_CAL_RANGE))
+
+    def test_apply_calibration_2d_masks_special_pixels_to_nan(self):
+        cam = _make_fake_connected_camera()
+        frame = _make_calibrated_frame(7424, cal_mode=int(reg.CalibrationMode.RT))
+        frame[2, 0] = int(SpecialPixel.SATURATED)  # 65535
+        frame[2, 1] = int(SpecialPixel.OVER_CAL_RANGE)  # 65533
+        frame[2, 2] = int(SpecialPixel.UNDER_CAL_RANGE)  # 65532
+        frame[2, 3] = int(SpecialPixel.BAD_PIXEL)  # 65534
+        frame[2, 4] = 65520  # highest valid pixel (SPECIAL_PIXEL_MIN - 1)
+
+        out = cam._apply_calibration(frame)
+        assert out.dtype == np.float32
+        assert np.all(np.isnan(out[0, :4]))
+        expected_max_valid = np.float32(65520) * (2.0**-8) + 273.15 - 273.15
+        expected_normal = np.float32(7424) * (2.0**-8) + 273.15 - 273.15
+        assert out[0, 4] == pytest.approx(expected_max_valid, rel=0, abs=1e-5)
+        assert np.all(np.isfinite(out[0, 4:]))
+        np.testing.assert_allclose(out[1:, :], expected_normal, rtol=0, atol=1e-5)
+
+    def test_apply_calibration_3d_masks_special_pixels_and_keeps_clean_frames_exact(self):
+        cam = _make_fake_connected_camera()
+        clean = _make_calibrated_frame(7424, cal_mode=int(reg.CalibrationMode.RT))
+        flagged = _make_calibrated_frame(7424, cal_mode=int(reg.CalibrationMode.RT))
+        flagged[2, 0] = int(SpecialPixel.SATURATED)
+        flagged[2, 1] = int(SpecialPixel.OVER_CAL_RANGE)
+        flagged[3, 2] = int(SpecialPixel.UNDER_CAL_RANGE)
+        flagged[3, 3] = int(SpecialPixel.BAD_PIXEL)
+        stack = np.stack([clean, flagged, clean.copy()])
+
+        out = cam._apply_calibration(stack)
+        assert out.dtype == np.float32
+        assert out.shape == (3, 4, 20)
+        expected = np.float32(7424) * (2.0**-8) + 273.15 - 273.15
+        # Clean frames are completely finite and exact
+        assert np.all(np.isfinite(out[0]))
+        assert np.all(np.isfinite(out[2]))
+        np.testing.assert_allclose(out[0], expected, rtol=0, atol=1e-5)
+        np.testing.assert_allclose(out[2], expected, rtol=0, atol=1e-5)
+        # Flagged frame maps special pixels to NaN and leaves valid pixels exact
+        assert np.isnan(out[1, 0, 0])
+        assert np.isnan(out[1, 0, 1])
+        assert np.isnan(out[1, 1, 2])
+        assert np.isnan(out[1, 1, 3])
+        assert out[1, 0, 2] == pytest.approx(expected, rel=0, abs=1e-5)
+
+    def test_apply_calibration_leaves_nuc_and_raw_untouched(self):
+        cam = _make_fake_connected_camera()
+        nuc = _make_calibrated_frame(
+            int(SpecialPixel.SATURATED),
+            cal_mode=int(reg.CalibrationMode.NUC),
+            data_exp=0,
+            data_offset=0.0,
+        )
+        out_nuc = cam._apply_calibration(nuc)
+        assert out_nuc.dtype == np.uint16
+        assert np.all(out_nuc == int(SpecialPixel.SATURATED))
+
+        raw_scaled = _make_calibrated_frame(
+            int(SpecialPixel.SATURATED),
+            cal_mode=int(reg.CalibrationMode.RAW),
+            data_exp=-8,
+            data_offset=0.0,
+        )
+        out_raw = cam._apply_calibration(raw_scaled)
+        assert out_raw.dtype == np.float32
+        assert np.all(np.isfinite(out_raw))
 
     def test_small_synthetic_frame_is_ignored_safely(self):
         cam = _make_fake_connected_camera()

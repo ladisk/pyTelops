@@ -99,3 +99,31 @@ reached a stable operating temperature:
 Running a NUC with a shutter closed or the lens covered produces an invalid
 correction -- ensure the camera has a clear view (or use ``mode="icu"`` for the
 internal shutter).
+
+Special pixels and saturation
+-----------------------------
+
+In calibrated modes (RT, IBR, IBI), Telops reserves raw ``uint16`` values above
+65520 (``>= 65521``) for status tags rather than valid radiometric counts,
+including ``SATURATED=65535``, ``BAD_PIXEL=65534``, ``OVER_CAL_RANGE=65533``,
+``UNDER_CAL_RANGE=65532``, and digital saturation tags (``65521`` and
+``65522``).
+
+When ``convert=True`` (the default in :meth:`~pyTelops.Camera.grab`,
+:meth:`~pyTelops.Camera.acquire`, :meth:`~pyTelops.Camera.read_frame`, and
+:meth:`~pyTelops.Camera.buffer_download`), calibrated ``float32`` frames map
+all pixels ``>= 65521`` to ``NaN`` instead of scaling them into misleading
+temperatures or radiance values.  Raw frames requested with ``convert=False``
+(as well as uncalibrated RAW and NUC ``uint16`` frames) keep the original
+``uint16`` tag values unchanged.
+
+To inspect which tags occurred in a raw ``uint16`` frame or stack, use
+:func:`pyTelops.special_pixel_counts` with :class:`pyTelops.SpecialPixel`:
+
+.. code-block:: python
+
+    from pyTelops import special_pixel_counts
+
+    raw = cam.grab(convert=False)
+    counts = special_pixel_counts(raw)
+    # e.g. {SpecialPixel.SATURATED: 12, SpecialPixel.OVER_CAL_RANGE: 4}

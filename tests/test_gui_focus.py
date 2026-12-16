@@ -1,5 +1,7 @@
 """Focus assist helpers of the live viewer (no display needed)."""
 
+import warnings
+
 import numpy as np
 
 from pyTelops.gui import focus_box, move_box, peaking_mask, resize_box, sharpness
@@ -93,3 +95,54 @@ def test_resize_box_keeps_the_centre_and_limits_the_size():
     assert resize_box(box, 1, 320, 256) == (124, 92, 196, 164)
     assert resize_box(box, -100, 320, 256) == (152, 120, 168, 136)
     assert resize_box(box, 100, 320, 256) == (32, 0, 288, 256)
+
+
+def test_sharpness_and_peaking_handle_partial_nan_without_warnings():
+    img = _edge(1)
+    img[10, 31] = np.nan
+    img[15, 32] = np.nan
+    img[5, 5] = np.nan
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        score = sharpness(img)
+        box_score = sharpness(img, (24, 0, 40, 32))
+        mask = peaking_mask(img)
+
+    assert np.isfinite(score) and score > 0.0
+    assert np.isfinite(box_score) and box_score > 0.0
+    assert mask.dtype == bool
+    assert mask.shape == img.shape
+    assert mask.any()
+    cols = np.unique(np.nonzero(mask)[1])
+    assert set(cols) <= {30, 31, 32, 33}
+
+
+def test_sharpness_and_peaking_handle_all_nan_without_warnings():
+    img = np.full((32, 64), np.nan, dtype=np.float32)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        score = sharpness(img)
+        box_score = sharpness(img, (8, 8, 24, 24))
+        mask = peaking_mask(img)
+
+    assert score == 0.0
+    assert box_score == 0.0
+    assert mask.dtype == bool
+    assert mask.shape == img.shape
+    assert not mask.any()
+
+
+def test_peaking_never_marks_nan_pixels_in_saturated_core():
+    # Hot region with a saturated NaN core inside a cooler background.
+    img = np.full((32, 64), 25.0, dtype=np.float32)
+    img[8:24, 20:44] = 80.0
+    img[11:21, 24:40] = np.nan
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        mask = peaking_mask(img)
+
+    assert mask.any()
+    assert not mask[np.isnan(img)].any()
