@@ -1,5 +1,6 @@
 """Tests for ``pytelops doctor`` (no camera: fake sysfs/proc trees and mocks)."""
 
+import io
 import json
 import socket
 import struct
@@ -254,6 +255,36 @@ class TestDiscovery:
         assert timeouts == [2.0, 2.0, 2.0]
         assert sleeps == [2.0, 2.0]
         assert capsys.readouterr().out == ""
+
+    def test_wait_writes_progress_to_stream_and_not_stdout(self, capsys):
+        clock = [0.0]
+        replies = [[], [], [CAM]]
+
+        def fake_discover(*, timeout=2.0):
+            clock[0] += 1.0
+            return replies.pop(0)
+
+        def fake_sleep(dt):
+            clock[0] += dt
+
+        buf = io.StringIO()
+        ctx = {}
+        with (
+            patch.object(doctor, "discover", side_effect=fake_discover),
+            patch.object(doctor.time, "monotonic", side_effect=lambda: clock[0]),
+            patch.object(doctor.time, "sleep", side_effect=fake_sleep),
+        ):
+            res = doctor.check_discovery(ctx, wait=20.0, progress=buf)
+
+        assert res["status"] == "ok"
+        lines = buf.getvalue().splitlines()
+        assert lines == [
+            "waiting for the camera to boot (1s of 20s)...",
+            "waiting for the camera to boot (4s of 20s)...",
+        ]
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert captured.err == ""
 
     def test_wait_respects_deadline_and_fails(self):
         clock = [0.0]
@@ -849,7 +880,7 @@ class TestCLI:
     def test_args_forwarded(self):
         with self.patched([doctor._chk("x", "ok")]) as m:
             assert main(["doctor", "--ip", "1.2.3.4", "--stream", "--frames", "7"]) == 0
-        m.assert_called_once_with(ip="1.2.3.4", stream=True, frames=7, wait=0.0)
+        m.assert_called_once_with(ip="1.2.3.4", stream=True, frames=7, wait=0.0, progress=None)
 
     def test_json_silent_with_prints_inside(self, capsys):
         def noisy(**kw):

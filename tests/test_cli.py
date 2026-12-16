@@ -1,6 +1,7 @@
 """Tests for CLI commands (no camera needed for most)."""
 
 import contextlib
+import sys
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -150,13 +151,26 @@ class TestDoctorCLI:
         checks = [{"name": "discovery", "status": "ok", "detail": "ok", "fix": ""}]
         with patch("pyTelops.doctor.run_doctor", return_value=(checks, {})) as run:
             assert main(["doctor", "--wait"]) == 0
-        run.assert_called_once_with(ip=None, stream=False, frames=20, wait=60.0)
+        run.assert_called_once_with(
+            ip=None, stream=False, frames=20, wait=60.0, progress=sys.stderr
+        )
 
     def test_doctor_wait_explicit_seconds(self):
         checks = [{"name": "discovery", "status": "ok", "detail": "ok", "fix": ""}]
         with patch("pyTelops.doctor.run_doctor", return_value=(checks, {})) as run:
             assert main(["doctor", "--wait", "30"]) == 0
-        run.assert_called_once_with(ip=None, stream=False, frames=20, wait=30.0)
+        run.assert_called_once_with(
+            ip=None, stream=False, frames=20, wait=30.0, progress=sys.stderr
+        )
+
+    def test_doctor_wait_json_disables_progress(self, capsys):
+        checks = [{"name": "discovery", "status": "ok", "detail": "ok", "fix": ""}]
+        with patch("pyTelops.doctor.run_doctor", return_value=(checks, {})) as run:
+            assert main(["doctor", "--wait", "--json"]) == 0
+        run.assert_called_once_with(ip=None, stream=False, frames=20, wait=60.0, progress=None)
+        captured = capsys.readouterr()
+        assert captured.err == ""
+        assert captured.out.count("\n") == 1
 
     @pytest.mark.parametrize("bad_wait", ["-1", "nan", "inf"])
     def test_doctor_wait_rejects_invalid(self, bad_wait):

@@ -18,6 +18,7 @@ import struct
 import sys
 import time
 from pathlib import Path
+from typing import TextIO
 
 from pyGigEVision import GVCPClient, GVCPError
 from pyGigEVision.standard import (
@@ -296,7 +297,14 @@ def _discovery_miss_fix(
     )
 
 
-def check_discovery(ctx, ip=None, *, wait: float = 0.0, link_up: bool | None = None):
+def check_discovery(
+    ctx,
+    ip=None,
+    *,
+    wait: float = 0.0,
+    link_up: bool | None = None,
+    progress: TextIO | None = None,
+):
     """Discover a Telops camera and populate ``ctx`` with its metadata.
 
     Parameters
@@ -311,6 +319,9 @@ def check_discovery(ctx, ip=None, *, wait: float = 0.0, link_up: bool | None = N
     link_up : bool or None, optional
         Whether any host Ethernet adapter reports carrier up, or ``None`` if
         unknown. Used to tailor remediation hints when discovery finds nothing.
+    progress : TextIO or None, optional
+        Stream to write per-retry wait progress lines to. Defaults to ``None``
+        (silent).
     """
     wait = _validate_wait(wait)
     start = time.monotonic()
@@ -344,9 +355,14 @@ def check_discovery(ctx, ip=None, *, wait: float = 0.0, link_up: bool | None = N
             match = cams
         if match or wait == 0.0:
             break
-        remaining = deadline - time.monotonic()
+        now = time.monotonic()
+        remaining = deadline - now
         if remaining <= 0.0:
             break
+        if progress is not None:
+            elapsed = max(0.0, now - start)
+            progress.write(f"waiting for the camera to boot ({elapsed:.0f}s of {wait:.0f}s)...\n")
+            progress.flush()
         if remaining > 2.0:
             time.sleep(min(2.0, remaining - 2.0))
             if time.monotonic() >= deadline:
@@ -654,6 +670,7 @@ def run_doctor(
     rmem_path="/proc/sys/net/core/rmem_max",
     arp_path="/proc/net/arp",
     wait: float = 0.0,
+    progress: TextIO | None = None,
 ):
     """Run all checks and return ``(checks, camera)``.
 
@@ -675,6 +692,9 @@ def run_doctor(
     wait : float, optional
         Maximum seconds to retry discovery while a camera boots. Default is 0
         (single discovery attempt).
+    progress : TextIO or None, optional
+        Stream to write per-retry wait progress lines to. Defaults to ``None``
+        (silent).
     """
     wait = _validate_wait(wait)
     ctx: dict = {}
@@ -696,7 +716,7 @@ def run_doctor(
         discovery_res = add(
             _safe(
                 "discovery",
-                lambda: check_discovery(ctx, ip, wait=wait, link_up=link_up),
+                lambda: check_discovery(ctx, ip, wait=wait, link_up=link_up, progress=progress),
             )
         )[0]
 

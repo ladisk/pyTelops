@@ -190,8 +190,13 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
     from . import doctor
 
+    progress = sys.stderr if args.wait > 0 and not args.json else None
     checks, camera = doctor.run_doctor(
-        ip=args.ip, stream=args.stream, frames=args.frames, wait=args.wait
+        ip=args.ip,
+        stream=args.stream,
+        frames=args.frames,
+        wait=args.wait,
+        progress=progress,
     )
     if args.json:
         print(json.dumps(doctor.report_dict(checks, camera), separators=(",", ":")))
