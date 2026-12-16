@@ -4,6 +4,15 @@ Changelog
 Version 0.3.2
 -------------
 
+- **Added:** ``pytelops doctor --wait [SECONDS]`` (default 60 s when the flag
+  is given without a value) and ``run_doctor(..., wait=...)`` to poll discovery
+  while a recently powered-on camera finishes booting, re-checking adapters if
+  the link comes up during the wait (issue #58).
+- **Changed:** ``pytelops doctor`` discovery-failure guidance now advises
+  waiting 1 to 2 minutes for a recently powered-on camera to boot before
+  suggesting a power cycle, leads with cable and power checks when no Ethernet
+  carrier is up, and reports any other Telops cameras that answered when
+  ``--ip`` does not match (issue #58).
 - **Added:** focus assist in the live viewer (``pytelops live``,
   ``cam.live_view()``): a sharpness score for the full frame or a focus box,
   focus peaking, and a zoom loupe around the cursor.
