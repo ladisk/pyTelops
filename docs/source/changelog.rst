@@ -7,6 +7,13 @@ Version 0.3.2
 - **Added:** focus assist in the live viewer (``pytelops live``,
   ``cam.live_view()``): a sharpness score for the full frame or a focus box,
   focus peaking, and a zoom loupe around the cursor.
+- **Added:** ``max_duration`` parameter on ``Camera.buffer_download()`` to cap
+  total wall-clock download time across probes, chunks, and retries, and
+  ``DownloadStats.n_rounds`` to record how many download rounds ran (issue #51).
+- **Changed:** ``Camera.buffer_download()`` now logs one per-round ``WARNING``
+  summary when frames are missing (including chunk numbers), even with
+  ``verbose=False``, and silences expected ``pyGigEVision.gvsp`` warnings
+  during the jumbo-packet size probe (issue #51).
 - **Fixed:** ``connect()``, ``wait_until_ready()``, readiness checks, setting
   changes that trigger a calibration reload (``integration_time``,
   ``resolution``, ``calibration_mode``), ``start_stream()``, and

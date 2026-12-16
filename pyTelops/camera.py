@@ -4914,6 +4914,7 @@ class Camera:
         order_tolerance: float = 0.05,
         chunk_size: int = 1000,
         return_headers: bool = False,
+        max_duration: float | None = None,
     ) -> np.ndarray | None | tuple[np.ndarray | None, list[FrameHeader | None]]:
         """Download frames from the internal memory buffer over Ethernet.
 
@@ -5032,6 +5033,16 @@ class Camera:
             (``strip_header=False, convert=False``) and use
             :func:`pyTelops.header_timestamps`, which reads the same bytes
             with numpy views.
+        max_duration : float or None, optional
+            Total wall-clock time limit in seconds across the probe, all
+            chunks, and recovery rounds. ``None`` (default) imposes no total
+            limit. Must be positive when set. If the limit is reached while
+            frames are still missing, the download stops cleanly and raises
+            :class:`~pyTelops.FrameIntegrityError` (unless
+            *max_dropped_frames* tolerates the missing count). The limit is
+            checked between chunks and rounds rather than mid-packet, so the
+            actual stop can exceed *max_duration* by a fraction of a second
+            while the current receive finishes and registers are restored.
 
         Returns
         -------
@@ -5058,8 +5069,12 @@ class Camera:
         ------
         RuntimeError
             If the camera is not connected.
+        ValueError
+            If *max_duration* is not positive.
         FrameIntegrityError
-            If more than *max_dropped_frames* frames are incomplete.
+            If more than *max_dropped_frames* frames are incomplete, if
+            *max_duration* expires with missing frames, or if frame ordering
+            corruption exceeds *order_tolerance*.
 
         Examples
         --------
@@ -5087,7 +5102,11 @@ class Camera:
         datetime.datetime(2026, 9, 8, 8, 0, 0, 123456, tzinfo=datetime.timezone.utc)
         """
         self._check_connected()
+        if max_duration is not None and max_duration <= 0:
+            raise ValueError("max_duration must be positive")
         self.last_download_stats = None
+        t_start = time.monotonic()
+        deadline = t_start + max_duration if max_duration is not None else None
 
         # Select sequence and get info
         self._gvcp.write_reg(reg.REG_MEMORY_BUFFER_SEQ_SELECTOR, sequence)
@@ -5114,15 +5133,20 @@ class Camera:
                 # Probe on the requested sequence: the probe writes the sequence
                 # selector, and a probe on another slot left the download
                 # reading the wrong sequence (issue #39).
-                packet_size = self._probe_max_packet_size(9000, sequence=sequence)
-                self._jumbo_probed = True
-                self.recommended_download_kwargs["packet_size"] = packet_size
+                packet_size = self._probe_max_packet_size(
+                    9000, sequence=sequence, deadline=deadline
+                )
+                if deadline is None or deadline - time.monotonic() > 0:
+                    self._jumbo_probed = True
+                    self.recommended_download_kwargs["packet_size"] = packet_size
                 if verbose and packet_size > 1500:
                     logger.info("Auto-selected jumbo packet_size=%d", packet_size)
             else:
                 packet_size = 1500
         elif packet_size > 1500:
-            probe_max = self._probe_max_packet_size(packet_size, sequence=sequence)
+            probe_max = self._probe_max_packet_size(
+                packet_size, sequence=sequence, deadline=deadline
+            )
             packet_size, pkt_warn = _resolve_packet_size(packet_size, probe_max)
             if pkt_warn:
                 logger.warning(pkt_warn)
@@ -5161,23 +5185,44 @@ class Camera:
         complete: set[int] = set()
         recovered_by_retry = 0
         first_pass_n_complete = 0
-        t_start = time.monotonic()
+        n_rounds = 0
+        timed_out = False
+        first_pass_timed_out = False
         try:
             round_idx = 0
             while True:
                 missing = _missing_positions(n_frames, complete)
                 if not missing or round_idx > retries:
                     break
+                if deadline is not None and deadline - time.monotonic() <= 0:
+                    timed_out = True
+                    if round_idx == 0:
+                        first_pass_timed_out = True
+                    break
+                round_started = False
                 for lo, hi in _group_contiguous(missing):
                     for c_lo in range(lo, hi + 1, chunk_size):
                         c_hi = min(c_lo + chunk_size - 1, hi)
+                        count = c_hi - c_lo + 1
+                        chunk_timeout = (
+                            timeout if timeout > 0 else max(count / 200.0 * 1.5 + 5.0, 10.0)
+                        )
+                        if deadline is not None:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                timed_out = True
+                                break
+                            chunk_timeout = min(chunk_timeout, remaining)
+                        if not round_started:
+                            n_rounds += 1
+                            round_started = True
                         got = self._download_range(
                             start_frame + c_lo,
-                            c_hi - c_lo + 1,
+                            count,
                             packet_size=packet_size,
                             bitrate_mbps=bitrate_mbps,
                             resend=resend,
-                            timeout=timeout,
+                            timeout=chunk_timeout,
                         )
                         for offset, (frame, info) in got.items():
                             pos = c_lo + offset
@@ -5193,8 +5238,35 @@ class Camera:
                         if pbar:
                             pbar.n = len(complete)
                             pbar.refresh()
+                    if timed_out:
+                        break
+                remaining_missing = _missing_positions(n_frames, complete)
+                if (
+                    not timed_out
+                    and remaining_missing
+                    and deadline is not None
+                    and deadline - time.monotonic() <= 0
+                ):
+                    timed_out = True
                 if round_idx == 0:
                     first_pass_n_complete = len(complete)
+                    if timed_out:
+                        first_pass_timed_out = True
+                if remaining_missing and round_started:
+                    bad_chunks = sorted({p // chunk_size + 1 for p in remaining_missing})
+                    chunk_word = "chunk" if len(bad_chunks) == 1 else "chunks"
+                    chunk_list = ", ".join(str(c) for c in bad_chunks)
+                    logger.warning(
+                        "Download round %d/%d: %d of %d frames missing (%s %s)",
+                        round_idx + 1,
+                        retries + 1,
+                        len(remaining_missing),
+                        n_frames,
+                        chunk_word,
+                        chunk_list,
+                    )
+                if timed_out:
+                    break
                 round_idx += 1
         finally:
             if pbar:
@@ -5230,6 +5302,7 @@ class Camera:
             resend_failed=int(resend.resend_failed),
             recovered_by_retry=recovered_by_retry,
             first_pass_n_complete=first_pass_n_complete,
+            n_rounds=n_rounds,
             elapsed_s=elapsed,
             packet_size_used=packet_size,
             bitrate_used=bitrate_mbps,
@@ -5241,7 +5314,9 @@ class Camera:
         self.last_download_stats = stats
 
         # Learn the starting bitrate from this download's first pass (auto only).
-        if self.auto_tune and not explicit_bitrate and n_frames > 0:
+        # Skip learning when max_duration cut round 0 short so an incomplete
+        # first pass caused by the wall-clock limit does not halve the bitrate.
+        if self.auto_tune and not explicit_bitrate and n_frames > 0 and not first_pass_timed_out:
             frac = stats.first_pass_n_complete / n_frames
             learned = _learn_bitrate(frac, bitrate_mbps)
             if verbose and learned != bitrate_mbps:
@@ -5258,17 +5333,27 @@ class Camera:
                 stats.throughput_mbps,
             )
 
+        if stats.n_incomplete > max_dropped_frames:
+            if timed_out:
+                raise FrameIntegrityError(
+                    f"{stats.n_incomplete} of {n_frames} frames missing when "
+                    f"max_duration={max_duration}s was reached after {n_rounds} "
+                    f"round(s) (missing frame IDs: {stats.incomplete_frame_ids[:20]}). "
+                    f"Raise max_duration, pass max_dropped_frames=N to tolerate gaps, "
+                    f"lower bitrate_mbps, or run tune_connection().",
+                    stats=stats,
+                )
+            if n_complete > 0:
+                raise FrameIntegrityError(
+                    f"{stats.n_incomplete} of {n_frames} frames could not be recovered "
+                    f"after {retries} paced retry rounds (missing frame IDs: "
+                    f"{stats.incomplete_frame_ids[:20]}). Pass max_dropped_frames=N to "
+                    f"tolerate gaps, lower bitrate_mbps, or run tune_connection().",
+                    stats=stats,
+                )
+
         if n_complete == 0:
             return (None, []) if return_headers else None
-
-        if stats.n_incomplete > max_dropped_frames:
-            raise FrameIntegrityError(
-                f"{stats.n_incomplete} of {n_frames} frames could not be recovered "
-                f"after {retries} paced retry rounds (missing frame IDs: "
-                f"{stats.incomplete_frame_ids[:20]}). Pass max_dropped_frames=N to "
-                f"tolerate gaps, lower bitrate_mbps, or run tune_connection().",
-                stats=stats,
-            )
 
         n_misordered = n_out_of_order + n_stride_gaps
         if verify_order and n_misordered:
@@ -5399,8 +5484,9 @@ class Camera:
         self._write_reg_retry(reg.REG_ACQUISITION_START, 1)
 
         out = {}
+        stall_timeout = min(10.0, timeout)
         deadline = time.monotonic() + timeout
-        stall_deadline = time.monotonic() + 10.0
+        stall_deadline = time.monotonic() + stall_timeout
         try:
             for _ in range(count):
                 remaining = deadline - time.monotonic()
@@ -5412,9 +5498,9 @@ class Camera:
                     offset = int(info.get("block_id", 0)) - 1
                     if 0 <= offset < count:
                         out[offset] = (frame, info)
-                    stall_deadline = time.monotonic() + 10.0
+                    stall_deadline = time.monotonic() + stall_timeout
                 elif time.monotonic() > stall_deadline:
-                    break  # no frames for 10s - stream is dead
+                    break  # no frames for stall_timeout - stream is dead
         finally:
             with suppress(GVCPError):
                 self._gvcp.write_reg(reg.REG_ACQUISITION_STOP, 1)
@@ -5447,7 +5533,9 @@ class Camera:
             return _MAX_AUTO_BITRATE
         return _auto_bitrate_cap(width, height)
 
-    def _probe_max_packet_size(self, desired, candidates=None, sequence=0):
+    def _probe_max_packet_size(
+        self, desired, candidates=None, sequence=0, deadline: float | None = None
+    ):
         """Find the largest packet size the path actually delivers.
 
         Streams a few buffered frames at each candidate size (largest first) and
@@ -5463,6 +5551,8 @@ class Camera:
         """
         if candidates is None:
             candidates = {1500, 4000, 8000, min(desired, 16260)}
+        if deadline is not None and deadline - time.monotonic() <= 0:
+            return 1500
         try:
             self._gvcp.write_reg(reg.REG_MEMORY_BUFFER_SEQ_SELECTOR, sequence)
             recorded = self._gvcp.read_reg(reg.REG_MEMORY_BUFFER_SEQ_RECORDED_SIZE)
@@ -5473,21 +5563,36 @@ class Camera:
             return 1500
 
         n_probe = min(4, int(recorded))
-        for size in sorted(candidates, reverse=True):
-            if size <= 1500:
-                break
-            got = self._download_range(
-                first_frame_id,
-                n_probe,
-                packet_size=int(size),
-                bitrate_mbps=1000,
-                resend=False,
-                timeout=5,
-            )
-            if len(got) == n_probe and all(
-                int(info.get("missing_packets", 1)) == 0 for _off, (_frame, info) in got.items()
-            ):
-                return int(size)
+        gvsp_logger = logging.getLogger("pyGigEVision.gvsp")
+        prev_level = gvsp_logger.level
+        raised_level = gvsp_logger.getEffectiveLevel() < logging.ERROR
+        if raised_level:
+            gvsp_logger.setLevel(logging.ERROR)
+        try:
+            for size in sorted(candidates, reverse=True):
+                if size <= 1500:
+                    break
+                probe_timeout = 5.0
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    probe_timeout = min(5.0, remaining)
+                got = self._download_range(
+                    first_frame_id,
+                    n_probe,
+                    packet_size=int(size),
+                    bitrate_mbps=1000,
+                    resend=False,
+                    timeout=probe_timeout,
+                )
+                if len(got) == n_probe and all(
+                    int(info.get("missing_packets", 1)) == 0 for _off, (_frame, info) in got.items()
+                ):
+                    return int(size)
+        finally:
+            if raised_level:
+                gvsp_logger.setLevel(prev_level)
         return 1500
 
     @staticmethod
