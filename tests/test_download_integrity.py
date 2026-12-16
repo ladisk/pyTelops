@@ -892,3 +892,367 @@ def test_learned_bitrate_is_capped_on_a_small_window():
 
 def test_explicit_bitrate_is_not_capped():
     assert _seen_bitrate(_cam_with_window(320, 128), bitrate_mbps=1000) == 1000
+
+
+@pytest.mark.parametrize("bad_duration", [0, 0.0, -1, -0.5])
+def test_buffer_download_rejects_non_positive_max_duration(bad_duration):
+    cam = _fake_cam_for_download()
+    with pytest.raises(ValueError, match="max_duration must be positive"):
+        cam.buffer_download(
+            n_frames=2, max_duration=bad_duration, convert=False, strip_header=False, verbose=False
+        )
+
+
+def test_download_stats_n_rounds_clean_and_retries():
+    assert DownloadStats(n_frames=5).n_rounds == 0
+
+    cam = _fake_cam_for_download()
+    cam._download_range = MagicMock(side_effect=_complete_range)
+    cam.buffer_download(n_frames=3, convert=False, strip_header=False, verbose=False)
+    assert cam.last_download_stats.n_rounds == 1
+
+    cam2 = _fake_cam_for_download()
+    attempts = {"n": 0}
+
+    def dr(frame_id, count, **kw):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            return {off: (np.ones((4, 4), np.uint16), {"missing_packets": 0}) for off in (0, 2)}
+        if attempts["n"] == 2:
+            return {}
+        return _complete_range(frame_id, count)
+
+    cam2._download_range = MagicMock(side_effect=dr)
+    cam2.buffer_download(n_frames=3, retries=4, convert=False, strip_header=False, verbose=False)
+    assert cam2.last_download_stats.n_rounds == 3
+
+
+def test_max_duration_stops_chunks_caps_timeout_and_skips_autotune():
+    cam = _fake_cam_for_download()
+    cam._probe_max_packet_size = MagicMock(return_value=1500)
+    now = [100.0]
+    seen_calls = []
+
+    def dr(frame_id, count, *, timeout, **kw):
+        seen_calls.append((frame_id, count, timeout))
+        if frame_id == 0:
+            now[0] += 6.0
+            return _complete_range(frame_id, count)
+        now[0] += 4.5  # crosses deadline (110.0)
+        return {
+            off: (np.full((4, 4), frame_id + off, np.uint16), {"missing_packets": 0})
+            for off in range(500)
+        }
+
+    cam._download_range = MagicMock(side_effect=dr)
+    with (
+        patch("pyTelops.camera.time.monotonic", side_effect=lambda: now[0]),
+        pytest.raises(FrameIntegrityError, match="max_duration") as exc_info,
+    ):
+        cam.buffer_download(
+            n_frames=2500,
+            chunk_size=1000,
+            retries=6,
+            max_duration=10.0,
+            convert=False,
+            strip_header=False,
+            verbose=False,
+        )
+
+    assert len(seen_calls) == 2  # chunk 3 and all retries skipped
+    assert seen_calls[0][2] == pytest.approx(10.0)  # auto-timeout 12.5 capped to remaining 10.0
+    assert seen_calls[1][2] == pytest.approx(4.0)  # auto-timeout 12.5 capped to remaining 4.0
+    assert all(t > 0 for _, _, t in seen_calls)
+    assert exc_info.value.stats.n_rounds == 1
+    assert exc_info.value.stats.n_frames == 1500
+    assert exc_info.value.stats.n_incomplete == 1000
+    assert "bitrate_mbps" not in cam.recommended_download_kwargs
+
+
+def test_max_duration_stops_retries_and_keeps_round0_autotune():
+    cam = _fake_cam_for_download()
+    cam._probe_max_packet_size = MagicMock(return_value=1500)
+    now = [50.0]
+    seen_timeouts = []
+
+    def dr(frame_id, count, *, timeout, **kw):
+        seen_timeouts.append(timeout)
+        if len(seen_timeouts) == 1:
+            now[0] += 2.0  # round 0 completes well before deadline
+            return {off: (np.ones((4, 4), np.uint16), {"missing_packets": 0}) for off in range(5)}
+        now[0] += 8.5  # round 1 expires max_duration
+        return {}
+
+    cam._download_range = MagicMock(side_effect=dr)
+    with (
+        patch("pyTelops.camera.time.monotonic", side_effect=lambda: now[0]),
+        pytest.raises(FrameIntegrityError, match="max_duration") as exc_info,
+    ):
+        cam.buffer_download(
+            n_frames=10,
+            retries=6,
+            timeout=20.0,
+            max_duration=10.0,
+            convert=False,
+            strip_header=False,
+            verbose=False,
+        )
+
+    assert len(seen_timeouts) == 2
+    assert seen_timeouts[0] == pytest.approx(10.0)
+    assert seen_timeouts[1] == pytest.approx(8.0)
+    assert exc_info.value.stats.n_rounds == 2
+    assert cam.recommended_download_kwargs["bitrate_mbps"] == 500.0
+
+
+def test_max_duration_zero_frames_raises_and_respects_tolerance():
+    cam = _fake_cam_for_download()
+    cam._probe_max_packet_size = MagicMock(return_value=1500)
+    now = [0.0]
+
+    def dr(frame_id, count, **kw):
+        now[0] += 5.0
+        return {}
+
+    cam._download_range = MagicMock(side_effect=dr)
+    with (
+        patch("pyTelops.camera.time.monotonic", side_effect=lambda: now[0]),
+        pytest.raises(FrameIntegrityError, match="max_duration") as exc_info,
+    ):
+        cam.buffer_download(
+            n_frames=4,
+            retries=3,
+            max_duration=3.0,
+            convert=False,
+            strip_header=False,
+            verbose=False,
+        )
+    assert exc_info.value.stats.n_frames == 0
+    assert exc_info.value.stats.n_incomplete == 4
+    assert exc_info.value.stats.n_rounds == 1
+
+    # Tolerated missing count preserves None return.
+    now[0] = 0.0
+    with patch("pyTelops.camera.time.monotonic", side_effect=lambda: now[0]):
+        out = cam.buffer_download(
+            n_frames=4,
+            retries=3,
+            max_duration=3.0,
+            max_dropped_frames=4,
+            convert=False,
+            strip_header=False,
+            verbose=False,
+        )
+    assert out is None
+
+
+def test_max_duration_restores_registers_and_caps_stall_timeout():
+    from pyGigEVision.standard import REG_SC_PACKET_DELAY, REG_SC_PACKET_SIZE
+
+    cam = _fake_cam_for_download()
+    cam._probe_max_packet_size = MagicMock(return_value=4000)
+    now = [10.0]
+    writes = []
+    float_writes = []
+    gvsp_timeouts = []
+
+    def rd(addr):
+        if addr == REG_SC_PACKET_DELAY:
+            return 1000
+        if addr == REG_SC_PACKET_SIZE:
+            return 1500
+        return 0
+
+    def wr(addr, value):
+        writes.append((addr, value))
+
+    def wr_float(addr, value):
+        float_writes.append((addr, value))
+
+    def get_frame(timeout=5.0):
+        gvsp_timeouts.append(timeout)
+        now[0] += timeout + 0.1  # simulate stall expiring the capped timeout
+        return None
+
+    cam._gvcp.read_reg.side_effect = rd
+    cam._gvcp.write_reg.side_effect = wr
+    cam._gvcp.read_float.return_value = 1000.0
+    cam._gvcp.write_float.side_effect = wr_float
+    cam._gvsp.get_frame_with_info.side_effect = get_frame
+
+    with (
+        patch("pyTelops.camera.time.monotonic", side_effect=lambda: now[0]),
+        patch("pyTelops.camera.time.sleep"),
+        pytest.raises(FrameIntegrityError, match="max_duration") as exc_info,
+    ):
+        cam.buffer_download(
+            n_frames=5,
+            retries=4,
+            packet_size=4000,
+            bitrate_mbps=500.0,
+            max_duration=2.0,
+            convert=False,
+            strip_header=False,
+            verbose=False,
+        )
+
+    assert exc_info.value.stats.n_rounds == 1
+    assert gvsp_timeouts and all(0 < t <= 2.0 for t in gvsp_timeouts)
+    assert len(gvsp_timeouts) == 1  # exited immediately after capped stall timeout
+    assert (reg.REG_MEMORY_BUFFER_DOWNLOAD_MODE, reg.MemoryBufferDownloadMode.OFF) in writes
+    assert (REG_SC_PACKET_DELAY, 1000) in writes
+    assert (REG_SC_PACKET_SIZE, 1500) in writes
+    assert (reg.REG_DOWNLOAD_BITRATE_MAX, 1000.0) in float_writes
+    cam.stop_stream.assert_called_once()
+
+
+def test_per_round_warning_log_emitted_even_when_not_verbose(caplog):
+    cam = _fake_cam_for_download()
+    cam._probe_max_packet_size = MagicMock(return_value=1500)
+    calls = {"n": 0}
+
+    def dr(frame_id, count, **kw):
+        calls["n"] += 1
+        # Round 0: drop pos 10 in chunk 1 (0..999) and pos 2100 in chunk 3 (2000..2499).
+        if frame_id == 0 and count == 1000:
+            return {
+                off: (np.full((4, 4), off, np.uint16), {"missing_packets": 0})
+                for off in range(1000)
+                if off != 10
+            }
+        if frame_id == 2000 and count == 500:
+            return {
+                off: (np.full((4, 4), 2000 + off, np.uint16), {"missing_packets": 0})
+                for off in range(500)
+                if off != 100
+            }
+        # Round 1: recover pos 10, still miss pos 2100.
+        if frame_id == 2100 and calls["n"] == 5:
+            return {}
+        return _complete_range(frame_id, count)
+
+    cam._download_range = MagicMock(side_effect=dr)
+    with caplog.at_level(logging.WARNING, logger="pyTelops.camera"):
+        out = cam.buffer_download(
+            n_frames=2500,
+            chunk_size=1000,
+            retries=6,
+            convert=False,
+            strip_header=False,
+            verbose=False,
+        )
+
+    assert out.shape[0] == 2500
+    assert cam.last_download_stats.n_rounds == 3
+    round_warnings = [
+        r.message
+        for r in caplog.records
+        if r.levelno == logging.WARNING and r.message.startswith("Download round ")
+    ]
+    assert round_warnings == [
+        "Download round 1/7: 2 of 2500 frames missing (chunks 1, 3)",
+        "Download round 2/7: 1 of 2500 frames missing (chunk 3)",
+    ]
+
+
+def test_probe_silences_gvsp_warnings_and_restores_level(caplog):
+    gvsp_logger = logging.getLogger("pyGigEVision.gvsp")
+    orig_level = gvsp_logger.level
+    try:
+        for start_level, expected_during in (
+            (logging.NOTSET, logging.ERROR),
+            (logging.DEBUG, logging.ERROR),
+            (logging.CRITICAL, logging.CRITICAL),
+        ):
+            gvsp_logger.setLevel(start_level)
+            cam = _probe_cam()
+            seen_levels = []
+
+            def dr(frame_id, count, *, packet_size, _seen=seen_levels, **kw):
+                _seen.append(gvsp_logger.level)
+                gvsp_logger.warning("expected jumbo probe drop at %d", packet_size)
+                miss = 0 if packet_size <= 8000 else 5
+                return {
+                    off: (np.ones((4, 4), np.uint16), {"missing_packets": miss})
+                    for off in range(count)
+                }
+
+            cam._download_range = MagicMock(side_effect=dr)
+            caplog.clear()
+            with caplog.at_level(logging.WARNING):
+                assert cam._probe_max_packet_size(9000) == 8000
+            assert seen_levels and all(lv == expected_during for lv in seen_levels)
+            assert not [r for r in caplog.records if r.name == "pyGigEVision.gvsp"]
+            assert gvsp_logger.level == start_level
+
+        # Original raw level is restored even if _download_range raises.
+        gvsp_logger.setLevel(logging.NOTSET)
+        cam_err = _probe_cam()
+        cam_err._download_range = MagicMock(side_effect=RuntimeError("boom"))
+        with pytest.raises(RuntimeError, match="boom"):
+            cam_err._probe_max_packet_size(9000)
+        assert gvsp_logger.level == logging.NOTSET
+    finally:
+        gvsp_logger.setLevel(orig_level)
+
+
+def test_probe_max_packet_size_respects_deadline():
+    cam = _probe_cam()
+    now = [100.0]
+    seen = []
+
+    def dr(frame_id, count, *, packet_size, timeout, **kw):
+        seen.append((packet_size, timeout))
+        now[0] += 1.5  # first probe (9000) consumes 1.5s, second (8000) crosses 102.0
+        return {}
+
+    cam._download_range = MagicMock(side_effect=dr)
+    with patch("pyTelops.camera.time.monotonic", side_effect=lambda: now[0]):
+        assert cam._probe_max_packet_size(9000, deadline=102.0) == 1500
+
+    # Clamps timeout to remaining (2.0s then 0.5s) and stops before trying 4000.
+    assert seen == [(9000, pytest.approx(2.0)), (8000, pytest.approx(0.5))]
+
+    # Already-expired deadline bails out without calling _download_range.
+    cam2 = _probe_cam()
+    cam2._download_range = MagicMock()
+    with patch("pyTelops.camera.time.monotonic", return_value=105.0):
+        assert cam2._probe_max_packet_size(9000, deadline=102.0) == 1500
+    cam2._download_range.assert_not_called()
+
+    # buffer_download passes deadline to the probe and does not cache 1500 on probe timeout.
+    cam3 = _probe_cam()
+    now3 = [10.0]
+
+    def dr3(frame_id, count, *, packet_size, timeout, **kw):
+        now3[0] += 3.0  # expires max_duration=2.0 during the probe
+        return {}
+
+    cam3._download_range = MagicMock(side_effect=dr3)
+    with (
+        patch("pyTelops.camera.time.monotonic", side_effect=lambda: now3[0]),
+        pytest.raises(FrameIntegrityError, match="max_duration") as exc_info,
+    ):
+        cam3.buffer_download(
+            n_frames=4,
+            max_duration=2.0,
+            convert=False,
+            strip_header=False,
+            verbose=False,
+        )
+    assert exc_info.value.stats.n_rounds == 0
+    assert cam3._jumbo_probed is False
+    assert "packet_size" not in cam3.recommended_download_kwargs
+
+
+def test_sim_camera_buffer_download_n_rounds_and_max_duration():
+    from pyTelops.mcp.sim import SimCamera
+
+    sim = SimCamera()
+    sim.connect()
+    sim.world.seq_frames[0] = 5
+    out = sim.buffer_download(sequence=0, max_duration=10.0, verbose=False)
+    assert out.shape[0] == 5
+    assert sim.last_download_stats.n_rounds == 1
+    with pytest.raises(ValueError, match="max_duration must be positive"):
+        sim.buffer_download(sequence=0, max_duration=0, verbose=False)

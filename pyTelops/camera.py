@@ -100,11 +100,18 @@ from .header import (  # noqa: E402
 # honour the documented "unsupported -> None" contract (issue #16).
 _TEMPERATURE_UNSUPPORTED_SENTINEL = -138.30128479003906
 
-# GVCP status codes the camera may return while a NUC is running and registers
-# are temporarily unavailable (issue #45).
+# GVCP status codes the camera returns transiently while loading a calibration,
+# running an internal correction, or executing a NUC (issues #45, #46).
 _GVCP_BUSY = 0x8007
 _GVCP_GENERIC_ERROR = 0x8FFF
 _GVCP_BUSY_STATUSES = frozenset({_GVCP_BUSY, _GVCP_GENERIC_ERROR})
+# TDC bits that indicate calibration loading or image correction is still in
+# progress even if REG_DEVICE_NOT_READY temporarily reads 0.
+_TDC_CAL_LOADING_MASK = (
+    reg.TDC_WAITING_FOR_CAL_INIT
+    | reg.TDC_WAITING_FOR_CAL_DATA
+    | reg.TDC_WAITING_FOR_IMAGE_CORRECTION
+)
 
 # --- Enum string resolution ---
 _ENUM_ALIASES = {
@@ -655,11 +662,12 @@ class Camera:
         reclaimed automatically when the camera's heartbeat timeout
         expires (typically within 15 s).
 
-        After the GVCP handshake the driver applies a set of sensible
-        defaults (bad-pixel replacement on, fixed frame-rate mode, test
-        image off) and, if the camera reports ``REG_DEVICE_NOT_READY``,
-        blocks in :meth:`wait_until_ready` until it is ready. Idempotent
-        when already connected.
+        After the GVCP handshake, if the camera reports
+        ``REG_DEVICE_NOT_READY``, is busy loading a calibration, or has
+        calibration-loading TDC flags set, the driver blocks in
+        :meth:`wait_until_ready` until it is ready, then applies a set of
+        sensible defaults (bad-pixel replacement on, fixed frame-rate mode,
+        test image off). Idempotent when already connected.
 
         Parameters
         ----------
@@ -683,7 +691,10 @@ class Camera:
         RuntimeError
             If no Telops camera is found on the network.
         GVCPError
-            If the GVCP handshake fails or a register write is rejected.
+            If the GVCP handshake fails or a register read/write fails with a
+            non-busy error.
+        TimeoutError
+            If the camera does not become ready within the readiness timeout.
 
         Examples
         --------
@@ -795,9 +806,8 @@ class Camera:
         Camera._active_cameras[self._camera_ip] = self
 
         # Auto-wait if camera is not ready (cooling down, initializing, etc.)
-        with suppress(GVCPError):
-            if self._gvcp.read_reg(reg.REG_DEVICE_NOT_READY):
-                self.wait_until_ready(timeout=timeout, cooling_timeout=cooling_timeout)
+        if self._needs_ready_wait():
+            self.wait_until_ready(timeout=timeout, cooling_timeout=cooling_timeout)
 
         # Apply sensible defaults (after camera is ready so writes succeed)
         with suppress(GVCPError):
@@ -809,21 +819,41 @@ class Camera:
         with suppress(GVCPError):
             self._gvcp.write_reg(reg.REG_TEST_IMAGE_SELECTOR, reg.TestImageSelector.OFF)
 
+    def _needs_ready_wait(self) -> bool:
+        """Return True if the camera is not ready, busy, or loading calibration."""
+        try:
+            if self._gvcp.read_reg(reg.REG_DEVICE_NOT_READY):
+                return True
+        except GVCPError as e:
+            return e.status in _GVCP_BUSY_STATUSES
+        try:
+            tdc = self._gvcp.read_reg(reg.REG_TDC_STATUS)
+        except GVCPError as e:
+            return e.status in _GVCP_BUSY_STATUSES
+        return bool(tdc & _TDC_CAL_LOADING_MASK)
+
     def wait_until_ready(
         self, timeout: float = 10.0, cooling_timeout: float = 600.0, verbose: bool = True
     ) -> None:
         """Block until the camera is ready, with two separate time budgets.
 
-        Polls ``REG_DEVICE_NOT_READY``. While the camera reports it is actively
-        cooling or initialising (its TDC status shows a "getting ready" reason),
-        it is waited out for up to *cooling_timeout* -- a from-ambient cooldown
-        legitimately takes several minutes. Otherwise -- the camera is not
-        responding, is wedged, or reports a non-recoverable state such as invalid
-        parameters -- only the short *timeout* is allowed, so a genuinely absent
-        or stuck camera fails fast instead of blocking for minutes. Once the
-        camera has shown any active-progress state the long budget applies for
-        the rest of the wait. Called automatically by :meth:`connect`,
-        :meth:`grab`, :meth:`acquire`, and :meth:`buffer_record`.
+        Polls ``REG_DEVICE_NOT_READY`` and ``REG_TDC_STATUS``. Transient
+        ``BUSY`` and ``GENERIC_ERROR`` replies (seen while the camera loads a
+        calibration or runs an internal correction) and UDP timeouts are
+        treated as not-ready; other :class:`~pyGigEVision.GVCPError` codes
+        raise immediately. Calibration-loading and image-correction TDC flags
+        also keep waiting even if ``REG_DEVICE_NOT_READY`` already reads 0.
+
+        While the camera reports it is actively cooling or initialising (its
+        TDC status shows a "getting ready" reason), it is waited out for up to
+        *cooling_timeout* -- a from-ambient cooldown legitimately takes several
+        minutes. Otherwise -- the camera is not responding, is wedged, or
+        reports a non-recoverable state such as invalid parameters -- only the
+        short *timeout* is allowed, so a genuinely absent or stuck camera fails
+        fast instead of blocking for minutes. Once the camera has shown any
+        active-progress state the long budget applies for the rest of the wait.
+        Called automatically by :meth:`connect`, :meth:`grab`, :meth:`acquire`,
+        and :meth:`buffer_record`.
 
         Parameters
         ----------
@@ -840,6 +870,9 @@ class Camera:
         ------
         TimeoutError
             If the camera is still not ready after the applicable budget.
+        GVCPError
+            If reading ``REG_DEVICE_NOT_READY`` fails with a permanent GVCP
+            status code (for example ``ACCESS_DENIED``).
         RuntimeError
             If the camera is not connected.
         """
@@ -868,10 +901,31 @@ class Camera:
         start = time.monotonic()
         printed = False
         progressing_seen = False
+        last_busy_err: GVCPError | None = None
 
         while True:
-            not_ready = self._gvcp.read_reg(reg.REG_DEVICE_NOT_READY)
-            if not not_ready:
+            try:
+                not_ready = self._gvcp.read_reg(reg.REG_DEVICE_NOT_READY)
+                last_busy_err = None
+            except GVCPError as e:
+                if e.status in _GVCP_BUSY_STATUSES:
+                    not_ready = 1
+                    last_busy_err = e
+                elif e.status == 0:
+                    not_ready = 1
+                    last_busy_err = None
+                else:
+                    raise
+
+            try:
+                tdc = self._gvcp.read_reg(reg.REG_TDC_STATUS) & ~reg.TDC_ACQUISITION_STARTED
+            except GVCPError as e:
+                tdc = 0
+                if e.status in _GVCP_BUSY_STATUSES:
+                    not_ready = 1
+                    last_busy_err = e
+
+            if not not_ready and not (tdc & _TDC_CAL_LOADING_MASK):
                 if verbose and printed:
                     print(
                         f"\rCamera ready. ({time.monotonic() - start:.0f}s)          ",
@@ -879,36 +933,48 @@ class Camera:
                     )
                 return
 
-            try:
-                tdc = self._gvcp.read_reg(reg.REG_TDC_STATUS) & ~reg.TDC_ACQUISITION_STARTED
-            except GVCPError:
-                tdc = 0
             if tdc & progressing_mask:
                 progressing_seen = True
 
             elapsed = time.monotonic() - start
             budget = cooling_timeout if progressing_seen else timeout
-            if elapsed > budget:
+            if elapsed >= budget:
                 reasons = [desc for flag, desc in _tdc_reasons.items() if tdc & flag]
-                why = ", ".join(reasons) if reasons else "not responding"
+                if reasons:
+                    why = ", ".join(reasons)
+                    cause = None
+                elif last_busy_err is not None:
+                    why = "camera busy (loading calibration or correction)"
+                    cause = last_busy_err
+                else:
+                    why = "not responding"
+                    cause = None
                 hint = (
                     "still cooling -- raise cooling_timeout"
                     if progressing_seen
                     else "not making progress -- check power, cabling, and that no other "
                     "application holds control"
                 )
-                raise TimeoutError(f"Camera not ready after {elapsed:.0f}s ({why}); {hint}.")
+                msg = f"Camera not ready after {elapsed:.0f}s ({why}); {hint}."
+                if cause is not None:
+                    raise TimeoutError(msg) from cause
+                raise TimeoutError(msg)
 
             if verbose:
                 reasons = [desc for flag, desc in _tdc_reasons.items() if tdc & flag]
-                msg = ", ".join(reasons) if reasons else "Not ready"
+                if reasons:
+                    msg = ", ".join(reasons)
+                elif last_busy_err is not None:
+                    msg = "Camera busy"
+                else:
+                    msg = "Not ready"
                 if tdc & reg.TDC_WAITING_FOR_COOLER:
                     with suppress(Exception):
                         msg += f" ({self.sensor_temperature('sensor'):.1f} C)"
                 print(f"\rWaiting: {msg} [{elapsed:.0f}s]          ", end="", flush=True)
                 printed = True
 
-            time.sleep(2.0)
+            time.sleep(min(2.0, budget - elapsed))
 
     @property
     def tdc_status(self) -> int:
@@ -1025,20 +1091,58 @@ class Camera:
     def _check_ready(self):
         """If camera is not ready, auto-wait with a status line."""
         self._check_connected()
-        try:
-            not_ready = self._gvcp.read_reg(reg.REG_DEVICE_NOT_READY)
-            if not_ready:
-                self.wait_until_ready()
-        except GVCPError:
-            pass
+        if self._needs_ready_wait():
+            self.wait_until_ready()
+
+    def _retry_while_busy(self, fn, *, timeout: float = 10.0, sleep_s: float = 0.5):
+        """Call *fn*, retrying while the camera replies with a transient busy error."""
+        deadline: float | None = None
+        while True:
+            try:
+                return fn()
+            except GVCPError as e:
+                if e.status not in _GVCP_BUSY_STATUSES:
+                    raise
+                now = time.monotonic()
+                if deadline is None:
+                    deadline = now + timeout
+                remaining = deadline - now
+                if remaining <= 0:
+                    raise
+                before_wait = now
+                self.wait_until_ready(timeout=remaining)
+                after_wait = time.monotonic()
+                if after_wait - before_wait < sleep_s:
+                    rem_after = deadline - after_wait
+                    if rem_after > 0:
+                        time.sleep(min(sleep_s, rem_after))
 
     def _check_fps_clamped(self, fps_before: float):
         """Warn if a settings change caused the frame rate to be clamped."""
-        fps_after = self._gvcp.read_float(reg.REG_ACQUISITION_FRAME_RATE)
-        if fps_after < fps_before - 0.5:
-            max_hz = self._gvcp.read_float(reg.REG_FRAME_RATE_MAX)
-            import warnings
 
+        def _read_after() -> tuple[float, float | None]:
+            fps_after = self._gvcp.read_float(reg.REG_ACQUISITION_FRAME_RATE)
+            max_hz = (
+                self._gvcp.read_float(reg.REG_FRAME_RATE_MAX)
+                if fps_after < fps_before - 0.5
+                else None
+            )
+            return fps_after, max_hz
+
+        try:
+            fps_after, max_hz = _read_after()
+        except GVCPError as e:
+            if e.status not in _GVCP_BUSY_STATUSES:
+                raise
+            self.wait_until_ready()
+            try:
+                fps_after, max_hz = _read_after()
+            except GVCPError as e2:
+                if e2.status in _GVCP_BUSY_STATUSES:
+                    return
+                raise
+
+        if max_hz is not None:
             warnings.warn(
                 f"Frame rate was reduced from {fps_before:.0f} to "
                 f"{fps_after:.0f} Hz (max for current settings: "
@@ -1163,6 +1267,7 @@ class Camera:
             self._gvcp.write_reg(reg.REG_EXPOSURE_AUTO, reg.ExposureAuto.OFF)
         fps_before = self._gvcp.read_float(reg.REG_ACQUISITION_FRAME_RATE)
         self._gvcp.write_float(reg.REG_EXPOSURE_TIME, us)
+        self._check_ready()
         self._check_fps_clamped(fps_before)
 
     #: Alias for :attr:`integration_time` (backward-compatible).
@@ -1339,6 +1444,7 @@ class Camera:
         self._gvcp.write_reg(
             reg.REG_CALIBRATION_MODE, int(_resolve_enum(mode, reg.CalibrationMode))
         )
+        self._check_ready()
 
     @property
     def resolution(self) -> tuple[int, int]:
@@ -1399,6 +1505,7 @@ class Camera:
         fps_before = self._gvcp.read_float(reg.REG_ACQUISITION_FRAME_RATE)
         self._gvcp.write_reg(reg.REG_WIDTH, w)
         self._gvcp.write_reg(reg.REG_HEIGHT, h + self.HEADER_ROWS)
+        self._check_ready()
         self._check_fps_clamped(fps_before)
 
     @property
@@ -1973,7 +2080,11 @@ class Camera:
             # Preserve upper flags and lower flag bits (DoNotFragment etc.)
             non_size_bits = pkt_reg & ~SC_PACKET_SIZE_MASK
             try:
-                self._gvcp.write_reg(REG_SC_PACKET_SIZE, non_size_bits | target_pkt_size)
+                self._retry_while_busy(
+                    lambda: self._gvcp.write_reg(
+                        REG_SC_PACKET_SIZE, non_size_bits | target_pkt_size
+                    )
+                )
             except GVCPError as e:
                 if not e.status:
                     raise  # timeout or local error, not a rejection
@@ -2015,8 +2126,8 @@ class Camera:
             sock_ip = self._local_ip
         ip_int = struct.unpack(">I", socket.inet_aton(sock_ip))[0]
 
-        self._gvcp.write_reg(REG_SC_DEST_ADDR, ip_int)
-        self._gvcp.write_reg(REG_SC_HOST_PORT, self._gvsp.port)
+        self._retry_while_busy(lambda: self._gvcp.write_reg(REG_SC_DEST_ADDR, ip_int))
+        self._retry_while_busy(lambda: self._gvcp.write_reg(REG_SC_HOST_PORT, self._gvsp.port))
 
         self._gvsp.start()
         self._streaming = True
@@ -2160,7 +2271,7 @@ class Camera:
             return
         if not self._streaming:
             self.start_stream()
-        self._gvcp.write_reg(reg.REG_ACQUISITION_START, 1)
+        self._retry_while_busy(lambda: self._gvcp.write_reg(reg.REG_ACQUISITION_START, 1))
         self._acquiring = True
 
     def acquisition_stop(self) -> None:
@@ -4803,6 +4914,7 @@ class Camera:
         order_tolerance: float = 0.05,
         chunk_size: int = 1000,
         return_headers: bool = False,
+        max_duration: float | None = None,
     ) -> np.ndarray | None | tuple[np.ndarray | None, list[FrameHeader | None]]:
         """Download frames from the internal memory buffer over Ethernet.
 
@@ -4921,6 +5033,16 @@ class Camera:
             (``strip_header=False, convert=False``) and use
             :func:`pyTelops.header_timestamps`, which reads the same bytes
             with numpy views.
+        max_duration : float or None, optional
+            Total wall-clock time limit in seconds across the probe, all
+            chunks, and recovery rounds. ``None`` (default) imposes no total
+            limit. Must be positive when set. If the limit is reached while
+            frames are still missing, the download stops cleanly and raises
+            :class:`~pyTelops.FrameIntegrityError` (unless
+            *max_dropped_frames* tolerates the missing count). The limit is
+            checked between chunks and rounds rather than mid-packet, so the
+            actual stop can exceed *max_duration* by a fraction of a second
+            while the current receive finishes and registers are restored.
 
         Returns
         -------
@@ -4947,8 +5069,12 @@ class Camera:
         ------
         RuntimeError
             If the camera is not connected.
+        ValueError
+            If *max_duration* is not positive.
         FrameIntegrityError
-            If more than *max_dropped_frames* frames are incomplete.
+            If more than *max_dropped_frames* frames are incomplete, if
+            *max_duration* expires with missing frames, or if frame ordering
+            corruption exceeds *order_tolerance*.
 
         Examples
         --------
@@ -4976,7 +5102,11 @@ class Camera:
         datetime.datetime(2026, 9, 8, 8, 0, 0, 123456, tzinfo=datetime.timezone.utc)
         """
         self._check_connected()
+        if max_duration is not None and max_duration <= 0:
+            raise ValueError("max_duration must be positive")
         self.last_download_stats = None
+        t_start = time.monotonic()
+        deadline = t_start + max_duration if max_duration is not None else None
 
         # Select sequence and get info
         self._gvcp.write_reg(reg.REG_MEMORY_BUFFER_SEQ_SELECTOR, sequence)
@@ -5003,15 +5133,20 @@ class Camera:
                 # Probe on the requested sequence: the probe writes the sequence
                 # selector, and a probe on another slot left the download
                 # reading the wrong sequence (issue #39).
-                packet_size = self._probe_max_packet_size(9000, sequence=sequence)
-                self._jumbo_probed = True
-                self.recommended_download_kwargs["packet_size"] = packet_size
+                packet_size = self._probe_max_packet_size(
+                    9000, sequence=sequence, deadline=deadline
+                )
+                if deadline is None or deadline - time.monotonic() > 0:
+                    self._jumbo_probed = True
+                    self.recommended_download_kwargs["packet_size"] = packet_size
                 if verbose and packet_size > 1500:
                     logger.info("Auto-selected jumbo packet_size=%d", packet_size)
             else:
                 packet_size = 1500
         elif packet_size > 1500:
-            probe_max = self._probe_max_packet_size(packet_size, sequence=sequence)
+            probe_max = self._probe_max_packet_size(
+                packet_size, sequence=sequence, deadline=deadline
+            )
             packet_size, pkt_warn = _resolve_packet_size(packet_size, probe_max)
             if pkt_warn:
                 logger.warning(pkt_warn)
@@ -5050,23 +5185,44 @@ class Camera:
         complete: set[int] = set()
         recovered_by_retry = 0
         first_pass_n_complete = 0
-        t_start = time.monotonic()
+        n_rounds = 0
+        timed_out = False
+        first_pass_timed_out = False
         try:
             round_idx = 0
             while True:
                 missing = _missing_positions(n_frames, complete)
                 if not missing or round_idx > retries:
                     break
+                if deadline is not None and deadline - time.monotonic() <= 0:
+                    timed_out = True
+                    if round_idx == 0:
+                        first_pass_timed_out = True
+                    break
+                round_started = False
                 for lo, hi in _group_contiguous(missing):
                     for c_lo in range(lo, hi + 1, chunk_size):
                         c_hi = min(c_lo + chunk_size - 1, hi)
+                        count = c_hi - c_lo + 1
+                        chunk_timeout = (
+                            timeout if timeout > 0 else max(count / 200.0 * 1.5 + 5.0, 10.0)
+                        )
+                        if deadline is not None:
+                            remaining = deadline - time.monotonic()
+                            if remaining <= 0:
+                                timed_out = True
+                                break
+                            chunk_timeout = min(chunk_timeout, remaining)
+                        if not round_started:
+                            n_rounds += 1
+                            round_started = True
                         got = self._download_range(
                             start_frame + c_lo,
-                            c_hi - c_lo + 1,
+                            count,
                             packet_size=packet_size,
                             bitrate_mbps=bitrate_mbps,
                             resend=resend,
-                            timeout=timeout,
+                            timeout=chunk_timeout,
                         )
                         for offset, (frame, info) in got.items():
                             pos = c_lo + offset
@@ -5082,8 +5238,35 @@ class Camera:
                         if pbar:
                             pbar.n = len(complete)
                             pbar.refresh()
+                    if timed_out:
+                        break
+                remaining_missing = _missing_positions(n_frames, complete)
+                if (
+                    not timed_out
+                    and remaining_missing
+                    and deadline is not None
+                    and deadline - time.monotonic() <= 0
+                ):
+                    timed_out = True
                 if round_idx == 0:
                     first_pass_n_complete = len(complete)
+                    if timed_out:
+                        first_pass_timed_out = True
+                if remaining_missing and round_started:
+                    bad_chunks = sorted({p // chunk_size + 1 for p in remaining_missing})
+                    chunk_word = "chunk" if len(bad_chunks) == 1 else "chunks"
+                    chunk_list = ", ".join(str(c) for c in bad_chunks)
+                    logger.warning(
+                        "Download round %d/%d: %d of %d frames missing (%s %s)",
+                        round_idx + 1,
+                        retries + 1,
+                        len(remaining_missing),
+                        n_frames,
+                        chunk_word,
+                        chunk_list,
+                    )
+                if timed_out:
+                    break
                 round_idx += 1
         finally:
             if pbar:
@@ -5119,6 +5302,7 @@ class Camera:
             resend_failed=int(resend.resend_failed),
             recovered_by_retry=recovered_by_retry,
             first_pass_n_complete=first_pass_n_complete,
+            n_rounds=n_rounds,
             elapsed_s=elapsed,
             packet_size_used=packet_size,
             bitrate_used=bitrate_mbps,
@@ -5130,7 +5314,9 @@ class Camera:
         self.last_download_stats = stats
 
         # Learn the starting bitrate from this download's first pass (auto only).
-        if self.auto_tune and not explicit_bitrate and n_frames > 0:
+        # Skip learning when max_duration cut round 0 short so an incomplete
+        # first pass caused by the wall-clock limit does not halve the bitrate.
+        if self.auto_tune and not explicit_bitrate and n_frames > 0 and not first_pass_timed_out:
             frac = stats.first_pass_n_complete / n_frames
             learned = _learn_bitrate(frac, bitrate_mbps)
             if verbose and learned != bitrate_mbps:
@@ -5147,17 +5333,27 @@ class Camera:
                 stats.throughput_mbps,
             )
 
+        if stats.n_incomplete > max_dropped_frames:
+            if timed_out:
+                raise FrameIntegrityError(
+                    f"{stats.n_incomplete} of {n_frames} frames missing when "
+                    f"max_duration={max_duration}s was reached after {n_rounds} "
+                    f"round(s) (missing frame IDs: {stats.incomplete_frame_ids[:20]}). "
+                    f"Raise max_duration, pass max_dropped_frames=N to tolerate gaps, "
+                    f"lower bitrate_mbps, or run tune_connection().",
+                    stats=stats,
+                )
+            if n_complete > 0:
+                raise FrameIntegrityError(
+                    f"{stats.n_incomplete} of {n_frames} frames could not be recovered "
+                    f"after {retries} paced retry rounds (missing frame IDs: "
+                    f"{stats.incomplete_frame_ids[:20]}). Pass max_dropped_frames=N to "
+                    f"tolerate gaps, lower bitrate_mbps, or run tune_connection().",
+                    stats=stats,
+                )
+
         if n_complete == 0:
             return (None, []) if return_headers else None
-
-        if stats.n_incomplete > max_dropped_frames:
-            raise FrameIntegrityError(
-                f"{stats.n_incomplete} of {n_frames} frames could not be recovered "
-                f"after {retries} paced retry rounds (missing frame IDs: "
-                f"{stats.incomplete_frame_ids[:20]}). Pass max_dropped_frames=N to "
-                f"tolerate gaps, lower bitrate_mbps, or run tune_connection().",
-                stats=stats,
-            )
 
         n_misordered = n_out_of_order + n_stride_gaps
         if verify_order and n_misordered:
@@ -5288,8 +5484,9 @@ class Camera:
         self._write_reg_retry(reg.REG_ACQUISITION_START, 1)
 
         out = {}
+        stall_timeout = min(10.0, timeout)
         deadline = time.monotonic() + timeout
-        stall_deadline = time.monotonic() + 10.0
+        stall_deadline = time.monotonic() + stall_timeout
         try:
             for _ in range(count):
                 remaining = deadline - time.monotonic()
@@ -5301,9 +5498,9 @@ class Camera:
                     offset = int(info.get("block_id", 0)) - 1
                     if 0 <= offset < count:
                         out[offset] = (frame, info)
-                    stall_deadline = time.monotonic() + 10.0
+                    stall_deadline = time.monotonic() + stall_timeout
                 elif time.monotonic() > stall_deadline:
-                    break  # no frames for 10s - stream is dead
+                    break  # no frames for stall_timeout - stream is dead
         finally:
             with suppress(GVCPError):
                 self._gvcp.write_reg(reg.REG_ACQUISITION_STOP, 1)
@@ -5336,7 +5533,9 @@ class Camera:
             return _MAX_AUTO_BITRATE
         return _auto_bitrate_cap(width, height)
 
-    def _probe_max_packet_size(self, desired, candidates=None, sequence=0):
+    def _probe_max_packet_size(
+        self, desired, candidates=None, sequence=0, deadline: float | None = None
+    ):
         """Find the largest packet size the path actually delivers.
 
         Streams a few buffered frames at each candidate size (largest first) and
@@ -5352,6 +5551,8 @@ class Camera:
         """
         if candidates is None:
             candidates = {1500, 4000, 8000, min(desired, 16260)}
+        if deadline is not None and deadline - time.monotonic() <= 0:
+            return 1500
         try:
             self._gvcp.write_reg(reg.REG_MEMORY_BUFFER_SEQ_SELECTOR, sequence)
             recorded = self._gvcp.read_reg(reg.REG_MEMORY_BUFFER_SEQ_RECORDED_SIZE)
@@ -5362,21 +5563,36 @@ class Camera:
             return 1500
 
         n_probe = min(4, int(recorded))
-        for size in sorted(candidates, reverse=True):
-            if size <= 1500:
-                break
-            got = self._download_range(
-                first_frame_id,
-                n_probe,
-                packet_size=int(size),
-                bitrate_mbps=1000,
-                resend=False,
-                timeout=5,
-            )
-            if len(got) == n_probe and all(
-                int(info.get("missing_packets", 1)) == 0 for _off, (_frame, info) in got.items()
-            ):
-                return int(size)
+        gvsp_logger = logging.getLogger("pyGigEVision.gvsp")
+        prev_level = gvsp_logger.level
+        raised_level = gvsp_logger.getEffectiveLevel() < logging.ERROR
+        if raised_level:
+            gvsp_logger.setLevel(logging.ERROR)
+        try:
+            for size in sorted(candidates, reverse=True):
+                if size <= 1500:
+                    break
+                probe_timeout = 5.0
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    probe_timeout = min(5.0, remaining)
+                got = self._download_range(
+                    first_frame_id,
+                    n_probe,
+                    packet_size=int(size),
+                    bitrate_mbps=1000,
+                    resend=False,
+                    timeout=probe_timeout,
+                )
+                if len(got) == n_probe and all(
+                    int(info.get("missing_packets", 1)) == 0 for _off, (_frame, info) in got.items()
+                ):
+                    return int(size)
+        finally:
+            if raised_level:
+                gvsp_logger.setLevel(prev_level)
         return 1500
 
     @staticmethod
