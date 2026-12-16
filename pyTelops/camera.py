@@ -4928,7 +4928,10 @@ class Camera:
             limit. Must be positive when set. If the limit is reached while
             frames are still missing, the download stops cleanly and raises
             :class:`~pyTelops.FrameIntegrityError` (unless
-            *max_dropped_frames* tolerates the missing count).
+            *max_dropped_frames* tolerates the missing count). The limit is
+            checked between chunks and rounds rather than mid-packet, so the
+            actual stop can exceed *max_duration* by a fraction of a second
+            while the current receive finishes and registers are restored.
 
         Returns
         -------
