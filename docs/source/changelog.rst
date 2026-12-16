@@ -7,6 +7,14 @@ Version 0.3.2
 - **Added:** focus assist in the live viewer (``pytelops live``,
   ``cam.live_view()``): a sharpness score for the full frame or a focus box,
   focus peaking, and a zoom loupe around the cursor.
+- **Fixed:** ``connect()``, ``wait_until_ready()``, readiness checks, setting
+  changes that trigger a calibration reload (``integration_time``,
+  ``resolution``, ``calibration_mode``), ``start_stream()``, and
+  ``acquisition_start()`` now wait or retry through transient ``GENERIC_ERROR``
+  and ``BUSY`` responses and calibration/correction TDC flags
+  (``TDC_WAITING_FOR_CAL_INIT``, ``TDC_WAITING_FOR_CAL_DATA``,
+  ``TDC_WAITING_FOR_IMAGE_CORRECTION``) instead of failing while the camera is
+  reloading a calibration (issue #46).
 - **Fixed:** ``Camera.nuc()`` now treats temporary ``BUSY`` (``0x8007``) and
   ``GENERIC_ERROR`` (``0x8FFF``) GVCP replies while polling
   ``REG_DEVICE_NOT_READY`` as not ready yet instead of aborting the NUC. Other
