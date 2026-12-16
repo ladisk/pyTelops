@@ -31,7 +31,10 @@ Add ``--stream`` to connect and receive ``--frames`` frames (default 20). This
 changes camera state. The command connects, applies the pyTelops defaults,
 runs free-run acquisition, restores the packet size and delay registers, and
 disconnects. It counts incomplete frames and gaps in the block IDs. It is
-skipped when trigger mode is on or the memory buffer is in use.
+skipped when trigger mode is on. When memory buffer mode is on and the buffer
+is idle or holding, the stream test runs without changing the buffer mode;
+when the buffer is busy (recording, updating, transmitting, or defragging) or
+in download mode, it warns instead of streaming.
 
 Add ``--json`` for scripts and agents. The command prints one JSON object
 with ``summary`` (counts per status), ``problems`` (every warning and

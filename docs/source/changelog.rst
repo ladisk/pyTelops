@@ -26,6 +26,11 @@ Version 0.3.2
   ``GENERIC_ERROR`` (``0x8FFF``) GVCP replies while polling
   ``REG_DEVICE_NOT_READY`` as not ready yet instead of aborting the NUC. Other
   GVCP errors still raise immediately (issue #45).
+- **Fixed:** ``pytelops doctor --stream`` no longer skips the stream test when
+  memory buffer mode is left on after a buffer recording. It now runs normally
+  when the buffer is idle or holding without modifying
+  ``REG_MEMORY_BUFFER_MODE``, and warns when the buffer is busy or in download
+  mode (issue #55).
 - **Fixed:** ``pytelops live`` and ``cam.live_view()`` now exit cleanly on
   Ctrl-C (SIGINT), SIGTERM, and SIGHUP instead of leaving the Tk window
   stuck open (issue #52).
