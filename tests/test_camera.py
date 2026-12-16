@@ -19,6 +19,7 @@ from pyGigEVision.standard import (
     REG_SC_PACKET_SIZE,
 )
 
+from pyTelops import IntegrationProbeStep
 from pyTelops import registers as reg
 from pyTelops.camera import Camera, _parse_download_headers, discover
 from pyTelops.header import (
@@ -3094,3 +3095,541 @@ class TestExposureCurveHelpers:
         read_addrs = [call.args[0] for call in cam._gvcp.read_reg.call_args_list]
         assert reg.REG_CAL_ACTIVE_POSIX not in read_addrs
         assert reg.REG_CAL_ACTIVE_BLOCK_POSIX not in read_addrs
+
+
+class TestMaxUnsaturatedIntegrationTime:
+    """Tests for Camera.max_unsaturated_integration_time() (issue #64)."""
+
+    @staticmethod
+    def _make_probe_camera(
+        *,
+        cal_mode: reg.CalibrationMode = reg.CalibrationMode.RT,
+        orig_us: float = 50.0,
+        orig_fps: float = 100.0,
+        orig_aec: reg.ExposureAuto = reg.ExposureAuto.OFF,
+        frame_fn=None,
+        clamp_max_us: float | None = None,
+        reject_above_us: float | None = None,
+        clamp_min_us: float | None = None,
+        quantize_us: float | None = None,
+        fps_limit_fn=None,
+        clock: list[float] | None = None,
+    ):
+        """Wire a stateful fake camera for max_unsaturated_integration_time tests."""
+        cam = _make_fake_connected_camera()
+        state = {
+            "cal_mode": int(cal_mode),
+            "us": float(orig_us),
+            "fps": float(orig_fps),
+            "aec": int(orig_aec),
+            "write_log": [],  # list of (timestamp, requested_us, actual_us)
+            "frame_counter": 0,
+            "events": [],  # chronological ("write" | "grab", timestamp, us)
+        }
+
+        def read_reg(addr):
+            if addr == reg.REG_CALIBRATION_MODE:
+                return state["cal_mode"]
+            if addr == reg.REG_EXPOSURE_AUTO:
+                return state["aec"]
+            if addr == REG_SC_PACKET_SIZE:
+                return 1500
+            return 0
+
+        def write_reg(addr, val):
+            if addr == reg.REG_EXPOSURE_AUTO:
+                state["aec"] = int(val)
+            elif addr == reg.REG_CALIBRATION_MODE:
+                state["cal_mode"] = int(val)
+            elif addr == reg.REG_ACQUISITION_START:
+                state["frame_counter"] = 0
+
+        def read_float(addr):
+            if addr == reg.REG_EXPOSURE_TIME:
+                return state["us"]
+            if addr == reg.REG_ACQUISITION_FRAME_RATE:
+                return state["fps"]
+            if addr == reg.REG_FRAME_RATE_MAX:
+                if fps_limit_fn is not None:
+                    return float(fps_limit_fn(state["us"]))
+                return max(state["fps"], orig_fps)
+            return 0.0
+
+        def write_float(addr, val):
+            if addr == reg.REG_EXPOSURE_TIME:
+                req = float(val)
+                t_now = clock[0] if clock is not None else 0.0
+                if reject_above_us is not None and req > reject_above_us:
+                    state["write_log"].append((t_now, req, None))
+                    state["events"].append(("write", t_now, None))
+                    raise GVCPError("exposure out of range", 0x8002)
+                actual = req
+                if clamp_max_us is not None:
+                    actual = min(actual, clamp_max_us)
+                if clamp_min_us is not None:
+                    actual = max(actual, clamp_min_us)
+                if quantize_us is not None:
+                    actual = round(actual / quantize_us) * quantize_us
+                state["us"] = actual
+                if fps_limit_fn is not None:
+                    max_fps = float(fps_limit_fn(actual))
+                    if state["fps"] > max_fps:
+                        state["fps"] = max_fps
+                state["write_log"].append((t_now, req, actual))
+                state["events"].append(("write", t_now, actual))
+            elif addr == reg.REG_ACQUISITION_FRAME_RATE:
+                target = float(val)
+                if fps_limit_fn is not None:
+                    target = min(target, float(fps_limit_fn(state["us"])))
+                state["fps"] = target
+
+        def get_frame(timeout=0.0):
+            if timeout == 0.0 and not cam._acquiring:
+                return None
+            idx = state["frame_counter"]
+            state["frame_counter"] += 1
+            t_now = clock[0] if clock is not None else 0.0
+            state["events"].append(("grab", t_now, state["us"]))
+            if frame_fn is not None:
+                return frame_fn(state["us"], idx)
+            return _make_calibrated_frame(7000, cal_mode=state["cal_mode"])
+
+        cam._gvcp.read_reg.side_effect = read_reg
+        cam._gvcp.write_reg.side_effect = write_reg
+        cam._gvcp.read_float.side_effect = read_float
+        cam._gvcp.write_float.side_effect = write_float
+        cam._gvsp.get_frame.side_effect = get_frame
+        return cam, state
+
+    @pytest.mark.parametrize("raw_mode", [reg.CalibrationMode.RAW, reg.CalibrationMode.RAW0])
+    def test_rejects_raw_modes_without_writing(self, raw_mode):
+        cam, state = self._make_probe_camera(cal_mode=raw_mode)
+        with pytest.raises(ValueError, match="calibrated mode"):
+            cam.max_unsaturated_integration_time(settle_s=0.0)
+        assert state["write_log"] == []
+
+    @pytest.mark.parametrize(
+        "kwargs",
+        [
+            {"step_us": 0.0},
+            {"step_us": -5.0},
+            {"step_us": float("nan")},
+            {"step_us": True},
+            {"n_frames": 0},
+            {"n_frames": -1},
+            {"n_frames": True},
+            {"n_frames": 2.5},
+            {"max_bad_fraction": -0.01},
+            {"max_bad_fraction": 1.01},
+            {"max_bad_fraction": False},
+            {"margin_us": -1.0},
+            {"margin_us": float("inf")},
+            {"settle_s": -0.5},
+            {"timeout": 0.0},
+            {"timeout": -2.0},
+            {"start_us": 0.0},
+            {"start_us": -10.0},
+            {"stop_us": 0.0},
+            {"start_us": 200.0, "stop_us": 100.0},
+        ],
+    )
+    def test_invalid_parameters_fail_fast(self, kwargs):
+        cam, state = self._make_probe_camera()
+        with pytest.raises(ValueError):
+            cam.max_unsaturated_integration_time(**kwargs)
+        assert state["write_log"] == []
+
+    def test_upward_bracket_bisect_margin_and_worst_frame(self):
+        # True saturation boundary is 137 us; only frame index 3 saturates above 137 us
+        # to verify the worst of n_frames=5 decides saturation.
+        def frame_fn(us, idx):
+            f = _make_calibrated_frame(int(min(60000, 100 * us)))
+            if us > 137.0 and idx == 3:
+                f[2, 0] = int(SpecialPixel.SATURATED)
+            return f
+
+        cam, state = self._make_probe_camera(orig_us=50.0, frame_fn=frame_fn)
+        final_us, steps = cam.max_unsaturated_integration_time(
+            start_us=50.0,
+            stop_us=500.0,
+            step_us=5.0,
+            n_frames=5,
+            margin_us=10.0,
+            settle_s=0.0,
+            apply=True,
+        )
+
+        assert all(isinstance(s, IntegrationProbeStep) for s in steps)
+        assert all(s.n_frames == 5 for s in steps)
+        # Clean boundary is within step_us=5.0 of 137.0, minus margin_us=10.0
+        clean_lo = final_us + 10.0
+        assert 132.0 <= clean_lo <= 137.0
+        assert state["us"] == pytest.approx(final_us)
+        # Confirm frozen dataclass contract
+        with pytest.raises(AttributeError):
+            steps[0].saturated = True  # type: ignore[misc]
+
+    def test_downward_bracket_when_start_is_none_and_current_saturated(self):
+        # Scene saturates above 35 us, camera starts at 200 us with start_us=None.
+        def frame_fn(us, idx):
+            f = _make_calibrated_frame(5000)
+            if us > 35.0:
+                f[2, 0] = int(SpecialPixel.OVER_CAL_RANGE)
+            return f
+
+        cam, state = self._make_probe_camera(orig_us=200.0, frame_fn=frame_fn)
+        final_us, steps = cam.max_unsaturated_integration_time(
+            step_us=2.0, n_frames=2, settle_s=0.0
+        )
+
+        assert steps[0].integration_time_us == pytest.approx(200.0)
+        assert steps[0].saturated is True
+        assert 33.0 <= final_us <= 35.0
+        assert state["us"] == pytest.approx(final_us)
+
+    def test_explicit_saturated_start_fails_and_restores_state(self):
+        def frame_fn(us, idx):
+            f = _make_calibrated_frame(5000)
+            if us >= 100.0:
+                f[2, 0] = int(SpecialPixel.SATURATED)
+            return f
+
+        cam, state = self._make_probe_camera(
+            orig_us=40.0,
+            orig_fps=120.0,
+            orig_aec=reg.ExposureAuto.CONTINUOUS,
+            frame_fn=frame_fn,
+        )
+        with pytest.raises(RuntimeError, match="Already saturated"):
+            cam.max_unsaturated_integration_time(start_us=150.0, n_frames=2, settle_s=0.0)
+
+        assert state["us"] == pytest.approx(40.0)
+        assert state["fps"] == pytest.approx(120.0)
+        assert state["aec"] == int(reg.ExposureAuto.CONTINUOUS)
+
+    def test_under_cal_range_moves_upward_and_fails_if_still_under_range(self):
+        # Under-range below 80 us, clean in [80, 150], saturated above 150 us.
+        def frame_fn(us, idx):
+            f = _make_calibrated_frame(5000)
+            if us < 80.0:
+                f[2, :4] = int(SpecialPixel.UNDER_CAL_RANGE)
+            elif us > 150.0:
+                f[2, 0] = int(SpecialPixel.SATURATED)
+            return f
+
+        cam, _ = self._make_probe_camera(orig_us=20.0, frame_fn=frame_fn)
+        final_us, steps = cam.max_unsaturated_integration_time(
+            start_us=20.0, stop_us=400.0, step_us=5.0, n_frames=2, settle_s=0.0
+        )
+        assert steps[0].saturated is False
+        assert steps[0].bad_fraction > 0.0
+        assert SpecialPixel.UNDER_CAL_RANGE in steps[0].special_pixels
+        assert 145.0 <= final_us <= 150.0
+
+        # If stop_us=60.0 (still under-range at clean_lo), fails and restores orig_us.
+        cam2, state2 = self._make_probe_camera(orig_us=20.0, frame_fn=frame_fn)
+        with pytest.raises(RuntimeError, match="bad_fraction"):
+            cam2.max_unsaturated_integration_time(
+                start_us=20.0, stop_us=60.0, step_us=5.0, n_frames=2, settle_s=0.0
+            )
+        assert state2["us"] == pytest.approx(20.0)
+
+    def test_bad_pixel_ignored_for_pass_fail_but_recorded(self):
+        def frame_fn(us, idx):
+            f = _make_calibrated_frame(7000)
+            # Permanent bad pixel and blank translation should not mark saturated
+            f[2, 0] = int(SpecialPixel.BAD_PIXEL)
+            f[2, 1] = int(SpecialPixel.BAD_EMISSIVITY)
+            f[2, 2] = int(SpecialPixel.BLANK_IMAGE_TRANSLATION)
+            if us > 120.0:
+                f[2, 3] = int(SpecialPixel.DIGITAL_SAT_HIGH)
+            return f
+
+        cam, _ = self._make_probe_camera(orig_us=50.0, frame_fn=frame_fn)
+        final_us, steps = cam.max_unsaturated_integration_time(
+            start_us=50.0, stop_us=300.0, step_us=5.0, n_frames=2, settle_s=0.0
+        )
+        assert 115.0 <= final_us <= 120.0
+        assert all(SpecialPixel.BAD_PIXEL in s.special_pixels for s in steps)
+        clean_steps = [s for s in steps if not s.saturated]
+        assert clean_steps
+        assert all(s.bad_fraction == 0.0 for s in clean_steps)
+
+    def test_hardware_clamping_readback_and_gvcp_error_upper_bound(self):
+        # 1. Hardware silently clamps writes above 180 us; scene never saturates.
+        cam1, state1 = self._make_probe_camera(orig_us=50.0, clamp_max_us=180.0)
+        final1, _ = cam1.max_unsaturated_integration_time(
+            start_us=50.0, stop_us=1000.0, step_us=5.0, n_frames=2, settle_s=0.0
+        )
+        assert final1 == pytest.approx(180.0)
+        assert state1["us"] == pytest.approx(180.0)
+
+        # 2. Hardware raises GVCPError above 200 us; scene never saturates.
+        cam2, state2 = self._make_probe_camera(orig_us=80.0, reject_above_us=200.0)
+        final2, _ = cam2.max_unsaturated_integration_time(
+            start_us=80.0, stop_us=1000.0, step_us=5.0, n_frames=2, settle_s=0.0
+        )
+        assert 195.0 <= final2 <= 200.0
+        assert state2["us"] == pytest.approx(final2)
+
+        # 3. Quantization stall in bisection terminates cleanly.
+        def sat_fn(us, idx):
+            f = _make_calibrated_frame(5000)
+            if us > 100.0:
+                f[2, 0] = int(SpecialPixel.SATURATED)
+            return f
+
+        cam3, _ = self._make_probe_camera(orig_us=90.0, quantize_us=10.0, frame_fn=sat_fn)
+        final3, steps3 = cam3.max_unsaturated_integration_time(
+            start_us=90.0, stop_us=200.0, step_us=0.5, n_frames=1, settle_s=0.0
+        )
+        assert final3 == pytest.approx(100.0)
+        assert len(steps3) < 15
+
+    def test_settle_delay_enforced_between_every_write_and_before_grab(self, monkeypatch):
+        clock = [100.0]
+
+        def fake_monotonic():
+            return clock[0]
+
+        def fake_sleep(seconds):
+            clock[0] += seconds
+
+        monkeypatch.setattr("pyTelops.camera.time.monotonic", fake_monotonic)
+        monkeypatch.setattr("pyTelops.camera.time.sleep", fake_sleep)
+
+        def frame_fn(us, idx):
+            f = _make_calibrated_frame(5000)
+            if us > 140.0:
+                f[2, 0] = int(SpecialPixel.SATURATED)
+            return f
+
+        cam, state = self._make_probe_camera(
+            orig_us=50.0,
+            frame_fn=frame_fn,
+            reject_above_us=250.0,
+            clock=clock,
+        )
+        cam.max_unsaturated_integration_time(
+            start_us=50.0,
+            stop_us=500.0,
+            step_us=10.0,
+            n_frames=2,
+            margin_us=5.0,
+            settle_s=1.5,
+            apply=True,
+        )
+
+        write_times = [entry[0] for entry in state["write_log"]]
+        assert len(write_times) >= 4
+        for t1, t2 in zip(write_times, write_times[1:], strict=False):
+            assert t2 - t1 >= 1.5 - 1e-9
+
+        # Every grab happened at least settle_s after the immediately preceding write.
+        last_write_t = None
+        n_grabs = 0
+        for kind, ev_t, _ in state["events"]:
+            if kind == "write":
+                last_write_t = ev_t
+            else:
+                n_grabs += 1
+                assert last_write_t is not None
+                assert ev_t - last_write_t >= 1.5 - 1e-9
+        assert n_grabs > 0
+
+    def test_no_warnings_leaked_fps_restored_and_apply_false_restores_all(self, caplog):
+        # Load a narrow USB exposure range so normal writes would emit UserWarning,
+        # and clamp frame_rate whenever exposure exceeds 150 us.
+        def frame_fn(us, idx):
+            f = _make_calibrated_frame(5000)
+            if us > 180.0:
+                f[2, 0] = int(SpecialPixel.SATURATED)
+            return f
+
+        def fps_limit_fn(us):
+            return 50.0 if us > 150.0 else 200.0
+
+        cam, state = self._make_probe_camera(
+            orig_us=50.0,
+            orig_fps=200.0,
+            orig_aec=reg.ExposureAuto.CONTINUOUS,
+            frame_fn=frame_fn,
+            fps_limit_fn=fps_limit_fn,
+        )
+        cam._calibration_info = {
+            0: {
+                "index": 0,
+                "posix": 12345,
+                "exposure_range_us": (40.0, 100.0),
+            }
+        }
+        orig_read_reg = cam._gvcp.read_reg.side_effect
+
+        def read_reg_with_posix(addr):
+            if addr == reg.REG_CAL_ACTIVE_POSIX:
+                return 12345
+            return orig_read_reg(addr)
+
+        cam._gvcp.read_reg.side_effect = read_reg_with_posix
+
+        with warnings.catch_warnings(record=True) as caught, caplog.at_level("WARNING"):
+            warnings.simplefilter("always")
+            final_us, _ = cam.max_unsaturated_integration_time(
+                start_us=50.0,
+                stop_us=400.0,
+                step_us=10.0,
+                margin_us=50.0,
+                n_frames=2,
+                settle_s=0.0,
+                apply=True,
+            )
+
+        assert [w for w in caught if issubclass(w.category, UserWarning)] == []
+        assert caplog.records == []
+        # final_us is around 125-130 us (<= 150 us), so orig_fps=200.0 must be restored.
+        assert 120.0 <= final_us <= 130.0
+        assert state["us"] == pytest.approx(final_us)
+        assert state["fps"] == pytest.approx(200.0)
+
+        # Now run with apply=False: orig_us, orig_fps, and orig_aec are all restored.
+        cam2, state2 = self._make_probe_camera(
+            orig_us=50.0,
+            orig_fps=200.0,
+            orig_aec=reg.ExposureAuto.CONTINUOUS,
+            frame_fn=frame_fn,
+            fps_limit_fn=fps_limit_fn,
+        )
+        with warnings.catch_warnings(record=True) as caught2:
+            warnings.simplefilter("always")
+            final_us2, _ = cam2.max_unsaturated_integration_time(
+                start_us=50.0,
+                stop_us=400.0,
+                step_us=10.0,
+                n_frames=2,
+                settle_s=0.0,
+                apply=False,
+            )
+
+        assert [w for w in caught2 if issubclass(w.category, UserWarning)] == []
+        assert 170.0 <= final_us2 <= 180.0
+        assert state2["us"] == pytest.approx(50.0)
+        assert state2["fps"] == pytest.approx(200.0)
+        assert state2["aec"] == int(reg.ExposureAuto.CONTINUOUS)
+
+    def test_keyboard_interrupt_restores_original_state(self):
+        calls = 0
+
+        def frame_fn(us, idx):
+            nonlocal calls
+            calls += 1
+            if calls >= 3:
+                raise KeyboardInterrupt("user cancelled")
+            return _make_calibrated_frame(5000)
+
+        cam, state = self._make_probe_camera(
+            orig_us=60.0,
+            orig_fps=150.0,
+            orig_aec=reg.ExposureAuto.ONCE,
+            frame_fn=frame_fn,
+        )
+        with pytest.raises(KeyboardInterrupt):
+            cam.max_unsaturated_integration_time(
+                start_us=100.0, stop_us=400.0, n_frames=2, settle_s=0.0
+            )
+
+        assert state["us"] == pytest.approx(60.0)
+        assert state["fps"] == pytest.approx(150.0)
+        assert state["aec"] == int(reg.ExposureAuto.ONCE)
+
+    def test_float32_quantization_below_start_us_does_not_bump_or_rewrite(self):
+        # float32(100.1) == 100.0999984741211 < 100.1 (lo_bound).
+        expected_q = float(np.float32(100.1))
+        assert expected_q < 100.1
+
+        cam, state = self._make_probe_camera(orig_us=50.0)
+        orig_write_float = cam._gvcp.write_float.side_effect
+
+        def write_float_f32(addr, val):
+            if addr == reg.REG_EXPOSURE_TIME:
+                val = float(np.float32(val))
+            return orig_write_float(addr, val)
+
+        cam._gvcp.write_float.side_effect = write_float_f32
+
+        final_us, steps = cam.max_unsaturated_integration_time(
+            start_us=100.1,
+            stop_us=100.1,
+            step_us=5.0,
+            margin_us=0.0,
+            n_frames=2,
+            settle_s=0.0,
+            apply=True,
+        )
+
+        assert len(steps) == 1
+        assert final_us == pytest.approx(expected_q, rel=0, abs=1e-9)
+        assert final_us <= steps[0].integration_time_us
+        # Single write for the probe; no spurious extra write to bump up to 100.1.
+        assert len(state["write_log"]) == 1
+
+    def test_bisection_quantized_readback_onto_bad_hi_never_promotes_clean_lo(self):
+        # Probe at 100 -> clean; probe at 110 -> saturated (bad_hi = 110).
+        # Next bisection probe (mid = 105) quantizes readback up onto 110 and
+        # happens not to saturate (flicker/noise). Must NOT promote clean_lo to 110.
+        seen_110 = 0
+
+        def frame_fn(us, idx):
+            nonlocal seen_110
+            f = _make_calibrated_frame(5000)
+            if us >= 110.0:
+                if seen_110 == 0:
+                    f[2, 0] = int(SpecialPixel.SATURATED)
+                if idx == 0:
+                    seen_110 += 1
+            return f
+
+        cam, state = self._make_probe_camera(orig_us=100.0, frame_fn=frame_fn)
+        orig_write_float = cam._gvcp.write_float.side_effect
+
+        def write_float_quantize_up(addr, val):
+            if addr == reg.REG_EXPOSURE_TIME and 100.0 < float(val) < 110.0:
+                val = 110.0
+            return orig_write_float(addr, val)
+
+        cam._gvcp.write_float.side_effect = write_float_quantize_up
+
+        final_us, _ = cam.max_unsaturated_integration_time(
+            start_us=100.0,
+            stop_us=110.0,
+            step_us=1.0,
+            n_frames=1,
+            settle_s=0.0,
+            apply=True,
+        )
+
+        assert final_us == pytest.approx(100.0)
+        assert state["us"] == pytest.approx(100.0)
+
+    def test_worst_frame_ranking_does_not_hide_low_side_failure_behind_passing_high_frac(self):
+        # Frame size is 4x20 = 80 pixels. max_bad_fraction = 0.05 (4 pixels).
+        # Frame 0: 1 SATURATED pixel (high_frac = 1/80 = 0.0125 <= 0.05, passing).
+        # Frame 1: 10 UNDER_CAL_RANGE pixels (high_frac = 0.0, combined_frac = 0.125 > 0.05).
+        # Frame 1 must win as worst frame so the final acceptance check rejects it.
+        def frame_fn(us, idx):
+            f = _make_calibrated_frame(5000)
+            if idx == 0:
+                f[2, 0] = int(SpecialPixel.SATURATED)
+            elif idx == 1:
+                f[2, :10] = int(SpecialPixel.UNDER_CAL_RANGE)
+            return f
+
+        cam, state = self._make_probe_camera(orig_us=50.0, frame_fn=frame_fn)
+        with pytest.raises(RuntimeError, match="bad_fraction"):
+            cam.max_unsaturated_integration_time(
+                start_us=100.0,
+                stop_us=100.0,
+                max_bad_fraction=0.05,
+                n_frames=2,
+                settle_s=0.0,
+            )
+        assert state["us"] == pytest.approx(50.0)

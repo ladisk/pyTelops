@@ -4,6 +4,12 @@ Changelog
 Version 0.3.2
 -------------
 
+- **Added:** ``Camera.max_unsaturated_integration_time()``,
+  ``IntegrationProbeStep``, and ``pytelops integration`` (with ``--find-max``)
+  to find the longest integration time without saturated pixels using
+  bracketing and bisection over live calibrated frames while enforcing
+  settling delays and restoring camera state on failure or with
+  ``apply=False`` (issue #64).
 - **Added:** Telops special-pixel detection (``SpecialPixel``,
   ``SPECIAL_PIXEL_MIN``, ``special_pixel_counts()``) and one-per-call
   ``UserWarning`` / log warnings in ``grab()``, ``acquire()``, and

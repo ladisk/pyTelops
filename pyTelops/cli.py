@@ -9,6 +9,7 @@ Usage::
     pytelops discover     Find cameras on the network
     pytelops info         Show camera configuration
     pytelops grab         Grab a single frame and save to file
+    pytelops integration  Read or find the longest unsaturated integration time
     pytelops live         Open live viewer (requires gui extra)
     pytelops setup        Configure OS (firewall rules, MTU)
     pytelops doctor       Check host, network and camera state
@@ -88,6 +89,116 @@ def cmd_grab(args: argparse.Namespace) -> int:
         output += ".npy"
 
     print(f"Saved {frame.shape} {frame.dtype} to {output}")
+    return 0
+
+
+def cmd_integration(args: argparse.Namespace) -> int:
+    """Read the current integration time or find the longest unsaturated one."""
+    import json
+
+    if args.find_max:
+        checks: list[tuple[str, bool]] = [
+            ("--step must be a finite number > 0", math.isfinite(args.step) and args.step > 0.0),
+            ("--frames must be an integer >= 1", args.frames >= 1),
+            (
+                "--max-bad-fraction must be a finite number in [0, 1]",
+                math.isfinite(args.max_bad_fraction) and 0.0 <= args.max_bad_fraction <= 1.0,
+            ),
+            (
+                "--margin must be a finite number >= 0",
+                math.isfinite(args.margin) and args.margin >= 0.0,
+            ),
+            (
+                "--settle must be a finite number >= 0",
+                math.isfinite(args.settle) and args.settle >= 0.0,
+            ),
+        ]
+        if args.start is not None:
+            checks.append(
+                (
+                    "--start must be a finite number > 0",
+                    math.isfinite(args.start) and args.start > 0.0,
+                )
+            )
+        if args.stop is not None:
+            checks.append(
+                (
+                    "--stop must be a finite number > 0",
+                    math.isfinite(args.stop) and args.stop > 0.0,
+                )
+            )
+        if (
+            args.start is not None
+            and args.stop is not None
+            and math.isfinite(args.start)
+            and math.isfinite(args.stop)
+        ):
+            checks.append(("--start must be <= --stop", args.start <= args.stop))
+
+        for message, ok in checks:
+            if not ok:
+                print(f"Error: {message}", file=sys.stderr)
+                return 2
+
+    from .camera import Camera
+
+    if not args.find_max:
+        with Camera(ip=args.ip) as cam:
+            us = cam.integration_time
+        if args.json:
+            print(json.dumps({"integration_time_us": us}, separators=(",", ":")))
+        else:
+            print(f"Integration time: {us:g} us")
+        return 0
+
+    try:
+        with Camera(ip=args.ip) as cam:
+            best_us, steps = cam.max_unsaturated_integration_time(
+                start_us=args.start,
+                stop_us=args.stop,
+                step_us=args.step,
+                max_bad_fraction=args.max_bad_fraction,
+                n_frames=args.frames,
+                margin_us=args.margin,
+                settle_s=args.settle,
+                apply=not args.no_apply,
+            )
+    except (RuntimeError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        payload = {
+            "integration_time_us": best_us,
+            "steps": [
+                {
+                    "integration_time_us": s.integration_time_us,
+                    "max_count": s.max_count,
+                    "special_pixels": {tag.name: cnt for tag, cnt in s.special_pixels.items()},
+                    "bad_fraction": s.bad_fraction,
+                    "saturated": s.saturated,
+                    "n_frames": s.n_frames,
+                }
+                for s in steps
+            ],
+        }
+        print(json.dumps(payload, separators=(",", ":")))
+    else:
+        status = "applied" if not args.no_apply else "not applied"
+        print(f"Max unsaturated integration time: {best_us:g} us ({status})")
+        if steps:
+            print(
+                f"{'Step':>4s}  {'Time (us)':>10s}  {'Max':>6s}  {'Bad %':>7s}  {'Status':<9s}  Tags"
+            )
+            for idx, s in enumerate(steps, 1):
+                state = "saturated" if s.saturated else "ok"
+                tags = (
+                    ", ".join(f"{tag.name}={cnt}" for tag, cnt in s.special_pixels.items()) or "-"
+                )
+                print(
+                    f"{idx:4d}  {s.integration_time_us:10.2f}  {s.max_count:6d}  "
+                    f"{100.0 * s.bad_fraction:6.2f}%  {state:<9s}  {tags}"
+                )
     return 0
 
 
@@ -269,6 +380,70 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_grab.add_argument("--timeout", type=float, default=5.0)
 
+    # integration
+    p_int = sub.add_parser(
+        "integration", help="Read or find the longest unsaturated integration time"
+    )
+    p_int.add_argument("--ip", default=None, help="Camera IP (auto-discover)")
+    p_int.add_argument(
+        "--find-max",
+        action="store_true",
+        help="Search for the longest integration time without saturated pixels",
+    )
+    p_int.add_argument(
+        "--start",
+        type=float,
+        default=None,
+        metavar="US",
+        help="Starting integration time in microseconds",
+    )
+    p_int.add_argument(
+        "--stop",
+        type=float,
+        default=None,
+        metavar="US",
+        help="Maximum integration time in microseconds",
+    )
+    p_int.add_argument(
+        "--step",
+        type=float,
+        default=5.0,
+        metavar="US",
+        help="Bisection resolution in microseconds (default: 5.0)",
+    )
+    p_int.add_argument(
+        "--max-bad-fraction",
+        type=float,
+        default=0.0,
+        help="Maximum allowed fraction of saturated/out-of-range pixels (default: 0.0)",
+    )
+    p_int.add_argument(
+        "--frames",
+        type=int,
+        default=5,
+        help="Raw frames evaluated per probe step (default: 5)",
+    )
+    p_int.add_argument(
+        "--margin",
+        type=float,
+        default=0.0,
+        metavar="US",
+        help="Safety margin subtracted from the found time in microseconds (default: 0.0)",
+    )
+    p_int.add_argument(
+        "--settle",
+        type=float,
+        default=1.0,
+        metavar="SECONDS",
+        help="Settling delay between integration-time writes in seconds (default: 1.0)",
+    )
+    p_int.add_argument(
+        "--no-apply",
+        action="store_true",
+        help="Restore original camera settings instead of applying the found time",
+    )
+    p_int.add_argument("--json", action="store_true", help="Print output as JSON")
+
     # live
     p_live = sub.add_parser("live", help="Open live viewer")
     p_live.add_argument("--ip", default=None)
@@ -340,6 +515,7 @@ def main(argv: list[str] | None = None) -> int:
         "discover": cmd_discover,
         "info": cmd_info,
         "grab": cmd_grab,
+        "integration": cmd_integration,
         "live": cmd_live,
         "setup": cmd_setup,
         "doctor": cmd_doctor,

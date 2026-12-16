@@ -32,6 +32,9 @@ Errors and results
 .. autoexception:: FrameIntegrityError
    :members:
 
+.. autoclass:: IntegrationProbeStep
+   :members:
+
 Frame headers
 -------------
 
