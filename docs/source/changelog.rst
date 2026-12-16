@@ -1,84 +1,42 @@
 Changelog
 =========
 
-Version 0.3.2
+Version 0.4.0
 -------------
 
-- **Added:** ``Camera.max_unsaturated_integration_time()``,
-  ``IntegrationProbeStep``, and ``pytelops integration`` (with ``--find-max``)
-  to find the longest integration time without saturated pixels using
-  bracketing and bisection over live calibrated frames while enforcing
-  settling delays and restoring camera state on failure or with
-  ``apply=False`` (issue #64).
-- **Added:** Telops special-pixel detection (``SpecialPixel``,
-  ``SPECIAL_PIXEL_MIN``, ``special_pixel_counts()``) and one-per-call
-  ``UserWarning`` / log warnings in ``grab()``, ``acquire()``, and
-  ``buffer_download()`` when calibrated frames contain saturation or
-  out-of-range tags (such as ``SATURATED=65535``, ``OVER_CAL_RANGE=65533``,
-  ``UNDER_CAL_RANGE=65532``), including with ``convert=False``; converted
-  float32 frames now map special pixels (``>= 65521``) to ``NaN`` instead of
-  bogus scaled temperatures, with NaN-safe live view rendering and focus
-  helpers (issues #47, #65).
-- **Added:** USB exposure-curve parsing in ``load_calibration_info()`` (with
-  ``(EL, MF, FW)`` matching and pre-connect resolution in ``connect()``),
-  ``exposure_range_us`` metadata on ``calibration_collections()`` and
-  ``calibration_active()``, ``Camera.integration_time_range()``,
-  ``Camera.recommended_integration_time()``, and a ``UserWarning`` when
-  setting ``cam.integration_time`` outside the active calibration's estimated
-  10% to 90% well-fill range (issue #47).
-- **Added:** reference overlay in the live viewer (``pytelops live --reference
-  --box --edge-percentile``, ``cam.live_view(reference=..., boxes=...,
-  edge_percentile=...)``) to align a remounted camera to a prior frame or stack
-  with magenta reference edges, optional ROI boxes, and a ``Ref`` toggle / ``r``
-  hotkey (issue #57).
-- **Added:** ``pytelops doctor --wait [SECONDS]`` (default 60 s when the flag
-  is given without a value) and ``run_doctor(..., wait=...)`` to poll discovery
-  while a recently powered-on camera finishes booting, re-checking adapters if
-  the link comes up during the wait (issue #58).
-- **Changed:** ``pytelops doctor`` discovery-failure guidance now advises
-  waiting 1 to 2 minutes for a recently powered-on camera to boot before
-  suggesting a power cycle, leads with cable and power checks when no Ethernet
-  carrier is up, and reports any other Telops cameras that answered when
-  ``--ip`` does not match (issue #58).
-- **Added:** focus assist in the live viewer (``pytelops live``,
-  ``cam.live_view()``): a sharpness score for the full frame or a focus box,
-  focus peaking, and a zoom loupe around the cursor.
-- **Added:** ``max_duration`` parameter on ``Camera.buffer_download()`` to cap
-  total wall-clock download time across probes, chunks, and retries, and
-  ``DownloadStats.n_rounds`` to record how many download rounds ran (issue #51).
-- **Changed:** ``Camera.buffer_download()`` now logs one per-round ``WARNING``
-  summary when frames are missing (including chunk numbers), even with
-  ``verbose=False``, and silences expected ``pyGigEVision.gvsp`` warnings
-  during the jumbo-packet size probe (issue #51).
-- **Fixed:** ``connect()``, ``wait_until_ready()``, readiness checks, setting
-  changes that trigger a calibration reload (``integration_time``,
-  ``resolution``, ``calibration_mode``), ``start_stream()``, and
-  ``acquisition_start()`` now wait or retry through transient ``GENERIC_ERROR``
-  and ``BUSY`` responses and calibration/correction TDC flags
-  (``TDC_WAITING_FOR_CAL_INIT``, ``TDC_WAITING_FOR_CAL_DATA``,
-  ``TDC_WAITING_FOR_IMAGE_CORRECTION``) instead of failing while the camera is
-  reloading a calibration (issue #46).
-- **Fixed:** ``Camera.nuc()`` now treats temporary ``BUSY`` (``0x8007``) and
-  ``GENERIC_ERROR`` (``0x8FFF``) GVCP replies while polling
-  ``REG_DEVICE_NOT_READY`` as not ready yet instead of aborting the NUC. Other
-  GVCP errors still raise immediately (issue #45).
-- **Fixed:** ``pytelops doctor --stream`` no longer skips the stream test when
-  memory buffer mode is left on after a buffer recording. It now runs normally
-  when the buffer is idle or holding without modifying
-  ``REG_MEMORY_BUFFER_MODE``, and warns when the buffer is busy or in download
-  mode (issue #55).
-- **Fixed:** ``pytelops live`` and ``cam.live_view()`` now exit cleanly on
-  Ctrl-C (SIGINT), SIGTERM, and SIGHUP instead of leaving the Tk window
-  stuck open (issue #52).
-- **Fixed:** ``pytelops live`` and ``cam.live_view()`` no longer blink or draw
-  solid-colour frames when packets are dropped. Incomplete frames are now
-  discarded while holding the last complete frame on screen and counting
-  dropped frames in the status bar. Live view now defaults to
-  ``packet_delay=1000`` ticks with automatic step-up (1000, 2000, 5000) when
-  incomplete frames accumulate, restores the camera's prior setting on close,
-  and accepts ``packet_delay`` / ``--packet-delay`` to override it (issue #61).
-- **Added:** ``Camera.read_frame_with_info()`` to return ``(frame, info)``
-  including GVSP delivery metadata such as ``complete`` (issue #61).
+- **Added:** focus assist in ``pytelops live`` and ``cam.live_view()``
+  (sharpness score, focus peaking, and zoom loupe).
+- **Added:** reference edge and box overlay in ``pytelops live --reference`` /
+  ``--box`` and ``cam.live_view()`` for aligning a remounted camera
+  (issue #57).
+- **Added:** ``Camera.max_unsaturated_integration_time()`` and
+  ``pytelops integration --find-max`` to find the longest unsaturated
+  integration time for the current scene (issue #64).
+- **Added:** special-pixel detection (``SpecialPixel``,
+  ``special_pixel_counts()``) with warnings in ``grab()``, ``acquire()``, and
+  ``buffer_download()`` when calibrated frames saturate or leave the
+  calibration range, plus USB exposure-curve helpers
+  ``integration_time_range()`` and ``recommended_integration_time()`` via
+  ``load_calibration_info()`` (issue #47).
+- **Changed:** converted float32 frames (``convert=True``) now map special
+  pixels (``>= 65521``, such as saturated or out-of-range pixels) to ``NaN``
+  instead of scaled values, and ``LiveView`` draws them in cyan; raw frames
+  stay unchanged (issue #65).
+- **Added:** ``max_duration`` time limit, ``DownloadStats.n_rounds``,
+  per-round missing-frame ``WARNING`` logs, and quiet jumbo-frame probing in
+  ``buffer_download()`` (issue #51).
+- **Added:** ``pytelops doctor --wait [SECONDS]`` to wait while a camera
+  boots, and updated discovery-miss advice to wait before power-cycling
+  (issue #58).
+- **Fixed:** ``pytelops live`` now exits cleanly on Ctrl-C, skips incomplete
+  frames instead of flashing solid colours, defaults ``packet_delay`` to 1000
+  ticks with automatic step-up on loss, and adds
+  ``Camera.read_frame_with_info()`` (issues #52, #61).
+- **Fixed:** ``pytelops doctor --stream`` now runs when memory buffer mode is
+  idle and warns when the buffer is busy or downloading (issue #55).
+- **Fixed:** ``connect()``, ``wait_until_ready()``, ``nuc()``, and setting
+  changes now wait through temporary ``BUSY`` / ``GENERIC_ERROR`` replies and
+  calibration reloads (issues #45, #46).
 
 Version 0.3.1
 -------------
