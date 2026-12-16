@@ -59,6 +59,7 @@ import atexit
 import datetime
 import ipaddress
 import logging
+import math
 import os
 import re
 import socket
@@ -67,6 +68,7 @@ import time
 import warnings
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, suppress
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -117,6 +119,19 @@ _EXPOSURE_WARN_TAGS = (
     SpecialPixel.OVER_CAL_RANGE,
     SpecialPixel.UNDER_CAL_RANGE,
     SpecialPixel.DIGITAL_SAT_HIGH,
+    SpecialPixel.DIGITAL_SAT_LOW,
+)
+
+# High-side and low-side exposure tags used by max_unsaturated_integration_time().
+# High-side tags increase monotonically with integration time and drive bracketing
+# and bisection; low-side tags are included in bad_fraction for final acceptance.
+_HIGH_SIDE_TAGS = (
+    SpecialPixel.SATURATED,
+    SpecialPixel.OVER_CAL_RANGE,
+    SpecialPixel.DIGITAL_SAT_HIGH,
+)
+_LOW_SIDE_TAGS = (
+    SpecialPixel.UNDER_CAL_RANGE,
     SpecialPixel.DIGITAL_SAT_LOW,
 )
 
@@ -493,6 +508,56 @@ def _parse_download_headers(raw: np.ndarray) -> list[FrameHeader | None]:
             stacklevel=3,
         )
     return headers
+
+
+@dataclass(frozen=True)
+class IntegrationProbeStep:
+    """Result of one integration-time probe step.
+
+    Produced by :meth:`Camera.max_unsaturated_integration_time` for each
+    probed integration time. Metrics are taken from the worst frame among the
+    ``n_frames`` raw frames captured at that setting.
+    """
+
+    #: Integration time actually reported by the camera after writing (us).
+    integration_time_us: float
+    #: Maximum raw uint16 pixel value in the worst frame (excluding the two
+    #: Telops header rows).
+    max_count: int
+    #: Counts of Telops special pixel tags present in the worst frame.
+    special_pixels: dict[SpecialPixel, int]
+    #: Fraction of usable pixels in the worst frame carrying any high-side or
+    #: low-side exposure/range special pixel tag.
+    bad_fraction: float
+    #: True when the worst frame's high-side saturation/over-range fraction
+    #: exceeds ``max_bad_fraction``.
+    saturated: bool
+    #: Number of raw frames captured and evaluated at this probe step.
+    n_frames: int
+
+
+def _validate_probe_float(
+    name: str,
+    value: float,
+    *,
+    min_value: float | None = None,
+    max_value: float | None = None,
+    strict_min: bool = False,
+) -> float:
+    """Validate a finite numeric argument (rejecting booleans) for probe helpers."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, np.integer, np.floating)):
+        raise ValueError(f"{name} must be a finite number, got {value!r}")
+    parsed = float(value)
+    if not math.isfinite(parsed):
+        raise ValueError(f"{name} must be finite, got {value!r}")
+    if min_value is not None:
+        if strict_min and parsed <= min_value:
+            raise ValueError(f"{name} must be > {min_value:g}, got {parsed:g}")
+        if not strict_min and parsed < min_value:
+            raise ValueError(f"{name} must be >= {min_value:g}, got {parsed:g}")
+    if max_value is not None and parsed > max_value:
+        raise ValueError(f"{name} must be <= {max_value:g}, got {parsed:g}")
+    return parsed
 
 
 class Camera:
@@ -2785,6 +2850,47 @@ class Camera:
                 frame = self._strip_headers(frame)
         return frame
 
+    def _acquire_raw(self, n_frames: int, timeout: float = 30.0) -> np.ndarray | None:
+        """Acquire *n_frames* raw uint16 frames with Telops headers intact.
+
+        Starts streaming and acquisition if not already active, drains any
+        residual queued frames, captures up to *n_frames* raw frames within
+        *timeout*, and restores prior stream/acquisition state. Does not emit
+        special-pixel warnings or apply calibration conversion.
+        """
+        self._check_ready()
+        was_streaming = self._streaming
+        was_acquiring = self._acquiring
+
+        frames = []
+        try:
+            if not self._streaming:
+                self._gvsp.flush()
+            else:
+                while self._gvsp.get_frame(timeout=0.0) is not None:
+                    pass
+            if not self._acquiring:
+                self.acquisition_start()
+            deadline = time.monotonic() + timeout
+            for _ in range(n_frames):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                result = self._gvsp.get_frame(timeout=remaining)
+                if result is not None:
+                    frames.append(result)
+            if not frames:
+                self._warn_if_stream_stalled(timeout)
+        finally:
+            if not was_acquiring:
+                self.acquisition_stop()
+            if not was_streaming:
+                self.stop_stream()
+
+        if not frames:
+            return None
+        return np.stack(frames)
+
     def acquire(
         self, n_frames: int, timeout: float = 30.0, strip_header: bool = True, convert: bool = True
     ) -> np.ndarray | None:
@@ -2832,38 +2938,9 @@ class Camera:
         of the batch is not a stale one from before this call. See the
         Notes section of :meth:`grab` for the full rationale (issue #21).
         """
-        self._check_ready()
-        was_streaming = self._streaming
-        was_acquiring = self._acquiring
-
-        frames = []
-        try:
-            if not self._streaming:
-                self._gvsp.flush()
-            else:
-                while self._gvsp.get_frame(timeout=0.0) is not None:
-                    pass
-            if not self._acquiring:
-                self.acquisition_start()
-            deadline = time.monotonic() + timeout
-            for _ in range(n_frames):
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                result = self._gvsp.get_frame(timeout=remaining)
-                if result is not None:
-                    frames.append(result)
-            if not frames:
-                self._warn_if_stream_stalled(timeout)
-        finally:
-            if not was_acquiring:
-                self.acquisition_stop()
-            if not was_streaming:
-                self.stop_stream()
-
-        if not frames:
+        result = self._acquire_raw(n_frames, timeout=timeout)
+        if result is None:
             return None
-        result = np.stack(frames)
         self._warn_special_pixels(result, stacklevel=3)
         if convert:
             result = self._apply_calibration(result)
@@ -3837,6 +3914,381 @@ class Camera:
                 f"temperature range [{t_min:g}, {t_max:g}] C."
             )
         return float(np.interp(temp_f, temps, curve[f"t{int(well_fill)}_us"]))
+
+    def max_unsaturated_integration_time(
+        self,
+        start_us: float | None = None,
+        stop_us: float | None = None,
+        step_us: float = 5.0,
+        max_bad_fraction: float = 0.0,
+        n_frames: int = 5,
+        margin_us: float = 0.0,
+        *,
+        settle_s: float = 1.0,
+        apply: bool = True,
+        timeout: float = 30.0,
+    ) -> tuple[float, list[IntegrationProbeStep]]:
+        """Find the longest integration time without saturated pixels.
+
+        Uses exponential bracketing followed by bisection over the live scene
+        to locate the longest integration time whose high-side saturation
+        fraction (``SATURATED``, ``OVER_CAL_RANGE``, ``DIGITAL_SAT_HIGH``) stays
+        at or below *max_bad_fraction*. Requires a calibrated mode (``NUC``,
+        ``RT``, ``IBR``, or ``IBI``) because RAW modes do not emit Telops
+        special pixel tags.
+
+        Parameters
+        ----------
+        start_us : float or None, optional
+            Lower-bound and initial probe integration time in microseconds.
+            When ``None`` (default), starts from the active calibration's
+            minimum well-fill time (if USB calibration info is loaded) or the
+            current :attr:`integration_time`, and brackets downward if already
+            saturated. When given explicitly and already saturated, raises
+            ``RuntimeError`` immediately.
+        stop_us : float or None, optional
+            Upper cap on integration time in microseconds. When ``None``
+            (default), caps at the active calibration's maximum well-fill time
+            if loaded, otherwise ``0.95 * 1e6 / frame_rate`` (or ``20000.0``
+            us if frame rate is zero).
+        step_us : float, optional
+            Bisection stopping resolution in microseconds. The returned
+            integration time is rounded down to a multiple of *step_us*
+            (clamped to the lower bound). Default ``5.0``.
+        max_bad_fraction : float, optional
+            Maximum allowed fraction of usable pixels with saturation or
+            out-of-range tags, in ``[0.0, 1.0]``. Default ``0.0``.
+        n_frames : int, optional
+            Number of raw frames captured per probe step; the worst frame
+            determines the step result. Default ``5``.
+        margin_us : float, optional
+            Safety margin in microseconds subtracted from the found clean
+            integration time before rounding down (clamped to the lower
+            bound). For long runs where the scene or specimen warms up over
+            time, setting a positive margin (for example ``10.0`` us) is
+            recommended to avoid saturation later in the measurement.
+            Default ``0.0``.
+        settle_s : float, optional
+            Minimum settling time in seconds enforced between every write to
+            :attr:`integration_time` and after each write before grabbing
+            frames. Default ``1.0``.
+        apply : bool, optional
+            If ``True`` (default), leave the camera at the chosen integration
+            time (restoring :attr:`frame_rate` if any higher probe clamped it).
+            If ``False``, restore the original integration time, frame rate,
+            and AEC mode.
+        timeout : float, optional
+            Per-probe frame acquisition timeout in seconds. Default ``30.0``.
+
+        Returns
+        -------
+        tuple of (float, list of IntegrationProbeStep)
+            ``(integration_time_us, steps)`` with the chosen integration time
+            and the ordered list of evaluated probe steps.
+
+        Raises
+        ------
+        RuntimeError
+            If the camera is not connected, no unsaturated integration time is
+            found, the best unsaturated step still exceeds *max_bad_fraction*
+            due to low-side out-of-range pixels, or frame acquisition times
+            out. Original camera settings are restored on any failure.
+        ValueError
+            If the camera is in a RAW calibration mode or any parameter is
+            invalid.
+        """
+        self._check_connected()
+
+        start_f = (
+            _validate_probe_float("start_us", start_us, min_value=0.0, strict_min=True)
+            if start_us is not None
+            else None
+        )
+        stop_f = (
+            _validate_probe_float("stop_us", stop_us, min_value=0.0, strict_min=True)
+            if stop_us is not None
+            else None
+        )
+        if start_f is not None and stop_f is not None and start_f > stop_f:
+            raise ValueError(f"start_us ({start_f:g}) must be <= stop_us ({stop_f:g})")
+        step_f = _validate_probe_float("step_us", step_us, min_value=0.0, strict_min=True)
+        max_bad_f = _validate_probe_float(
+            "max_bad_fraction", max_bad_fraction, min_value=0.0, max_value=1.0
+        )
+        if (
+            isinstance(n_frames, bool)
+            or not isinstance(n_frames, (int, np.integer))
+            or int(n_frames) < 1
+        ):
+            raise ValueError(f"n_frames must be an integer >= 1, got {n_frames!r}")
+        n_frames_int = int(n_frames)
+        margin_f = _validate_probe_float("margin_us", margin_us, min_value=0.0)
+        settle_f = _validate_probe_float("settle_s", settle_s, min_value=0.0)
+        timeout_f = _validate_probe_float("timeout", timeout, min_value=0.0, strict_min=True)
+
+        cal_mode = self.calibration_mode
+        if int(cal_mode) not in _CALIBRATED_HEADER_MODES:
+            raise ValueError(
+                f"max_unsaturated_integration_time() requires a calibrated mode "
+                f"(NUC, RT, IBR, or IBI), got {cal_mode.name}. RAW modes do not "
+                f"emit Telops special pixel tags (>= {SPECIAL_PIXEL_MIN})."
+            )
+
+        orig_us = self.integration_time
+        orig_fps = self.frame_rate
+        orig_aec = self.integration_time_auto
+        cal_range = self.integration_time_range()
+
+        if stop_f is not None:
+            upper_cap = stop_f
+        elif cal_range is not None:
+            upper_cap = cal_range[1]
+        elif orig_fps > 0.0:
+            upper_cap = 0.95 * 1e6 / orig_fps
+        else:
+            upper_cap = 20000.0
+
+        if start_f is not None:
+            lo_bound = start_f
+            t0 = start_f
+            if stop_f is None and upper_cap < start_f:
+                upper_cap = start_f
+        else:
+            lo_candidates = [1.0]
+            if orig_us > 0.0:
+                lo_candidates.append(orig_us)
+            if cal_range is not None and cal_range[0] > 0.0:
+                lo_candidates.append(cal_range[0])
+            lo_bound = min(*lo_candidates, upper_cap)
+            t0 = cal_range[0] if cal_range is not None else (orig_us if orig_us > 0.0 else lo_bound)
+            t0 = max(lo_bound, min(t0, upper_cap))
+
+        report: list[IntegrationProbeStep] = []
+        last_write_t: float | None = None
+        last_actual_us: float | None = None
+        write_attempted = False
+
+        def _write_us(target_us: float) -> None:
+            nonlocal last_write_t, last_actual_us, write_attempted
+            if last_write_t is not None and settle_f > 0.0:
+                elapsed = time.monotonic() - last_write_t
+                remaining = settle_f - elapsed
+                if remaining > 0.0:
+                    time.sleep(remaining)
+            write_attempted = True
+            last_actual_us = None
+            try:
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", UserWarning)
+                    self.integration_time = target_us
+            finally:
+                last_write_t = time.monotonic()
+
+        def _restore_original(*, swallow_errors: bool) -> None:
+            def _run(label: str, fn: Callable[[], None]) -> None:
+                if swallow_errors:
+                    try:
+                        fn()
+                    except Exception as exc:
+                        logger.warning("Failed to restore %s after probe error: %s", label, exc)
+                else:
+                    fn()
+
+            if write_attempted and (last_actual_us is None or abs(last_actual_us - orig_us) > 1e-6):
+                _run("integration_time", lambda: _write_us(orig_us))
+            if orig_fps > 0.0:
+
+                def _restore_fps() -> None:
+                    if abs(self.frame_rate - orig_fps) > 1e-3:
+                        with warnings.catch_warnings():
+                            warnings.simplefilter("ignore", UserWarning)
+                            self.frame_rate = orig_fps
+
+                _run("frame_rate", _restore_fps)
+            if orig_aec != reg.ExposureAuto.OFF:
+                _run(
+                    "integration_time_auto",
+                    lambda: setattr(self, "integration_time_auto", orig_aec),
+                )
+
+        def _probe(t_req: float) -> IntegrationProbeStep | None:
+            nonlocal last_actual_us
+            try:
+                _write_us(t_req)
+            except GVCPError:
+                return None
+            actual_us = self.integration_time
+            last_actual_us = actual_us
+            if settle_f > 0.0:
+                time.sleep(settle_f)
+            raw_frames = self._acquire_raw(n_frames_int, timeout=timeout_f)
+            if raw_frames is None or len(raw_frames) == 0:
+                raise RuntimeError(
+                    f"No frames received within {timeout_f:g} s while probing "
+                    f"integration_time={actual_us:g} us."
+                )
+
+            worst_key: tuple[bool, bool, float, float, int] | None = None
+            worst_counts: dict[SpecialPixel, int] = {}
+            worst_high_frac = 0.0
+            worst_combined_frac = 0.0
+            worst_max = 0
+            for idx in range(raw_frames.shape[0]):
+                frame = raw_frames[idx]
+                pixels = frame[self.HEADER_ROWS :, :]
+                n_pixels = pixels.size
+                if n_pixels <= 0:
+                    raise RuntimeError("Received empty frame during integration time probe.")
+                counts = special_pixel_counts(frame, has_header=True, header_rows=self.HEADER_ROWS)
+                high_frac = sum(counts.get(t, 0) for t in _HIGH_SIDE_TAGS) / n_pixels
+                combined_frac = (
+                    sum(counts.get(t, 0) for t in (*_HIGH_SIDE_TAGS, *_LOW_SIDE_TAGS)) / n_pixels
+                )
+                max_count = int(pixels.max())
+                key = (
+                    high_frac > max_bad_f,
+                    combined_frac > max_bad_f,
+                    high_frac,
+                    combined_frac,
+                    max_count,
+                )
+                if worst_key is None or key > worst_key:
+                    worst_key = key
+                    worst_counts = counts
+                    worst_high_frac = high_frac
+                    worst_combined_frac = combined_frac
+                    worst_max = max_count
+
+            step = IntegrationProbeStep(
+                integration_time_us=actual_us,
+                max_count=worst_max,
+                special_pixels=worst_counts,
+                bad_fraction=worst_combined_frac,
+                saturated=worst_high_frac > max_bad_f,
+                n_frames=int(raw_frames.shape[0]),
+            )
+            report.append(step)
+            return step
+
+        restoring = False
+        try:
+            step0 = _probe(t0)
+            if step0 is None:
+                raise RuntimeError(f"Camera rejected initial integration_time={t0:g} us.")
+
+            clean_step: IntegrationProbeStep | None = None
+            clean_lo: float
+            bad_hi: float | None = None
+
+            if step0.saturated:
+                if start_f is not None:
+                    raise RuntimeError(
+                        f"Already saturated at start_us={start_f:g} us "
+                        f"(actual {step0.integration_time_us:g} us, "
+                        f"bad_fraction={step0.bad_fraction:.4g})."
+                    )
+                bad_hi = step0.integration_time_us
+                t_prev = step0.integration_time_us
+                while t_prev > lo_bound + 1e-6:
+                    t_next = max(lo_bound, t_prev / 2.0)
+                    if t_next >= t_prev - 1e-6:
+                        break
+                    step = _probe(t_next)
+                    if step is None:
+                        break
+                    if not step.saturated:
+                        clean_step = step
+                        break
+                    if step.integration_time_us >= t_prev - 1e-3:
+                        break
+                    bad_hi = step.integration_time_us
+                    t_prev = step.integration_time_us
+
+                if clean_step is None:
+                    raise RuntimeError(
+                        f"Scene remains saturated down to minimum probed "
+                        f"integration time {bad_hi:g} us."
+                    )
+                clean_lo = clean_step.integration_time_us
+            else:
+                clean_step = step0
+                clean_lo = step0.integration_time_us
+                t_req = clean_lo
+                if t0 < upper_cap - 1e-6:
+                    while clean_lo < upper_cap - 1e-6:
+                        if t_req < step_f:
+                            t_next = min(upper_cap, t_req + step_f)
+                        else:
+                            t_next = min(upper_cap, t_req * 2.0)
+                        if t_next <= clean_lo + 1e-6:
+                            break
+                        step = _probe(t_next)
+                        if step is None:
+                            bad_hi = t_next
+                            break
+                        if step.saturated:
+                            bad_hi = step.integration_time_us
+                            break
+                        if step.integration_time_us <= clean_lo + 1e-3:
+                            if step.integration_time_us > clean_lo:
+                                clean_step = step
+                                clean_lo = step.integration_time_us
+                            break
+                        clean_step = step
+                        clean_lo = step.integration_time_us
+                        t_req = clean_lo
+                        if t_next >= upper_cap - 1e-6:
+                            break
+
+            if bad_hi is not None:
+                while (bad_hi - clean_lo) > step_f:
+                    mid = (clean_lo + bad_hi) / 2.0
+                    if mid <= clean_lo or mid >= bad_hi:
+                        break
+                    step = _probe(mid)
+                    if step is None:
+                        bad_hi = mid
+                        continue
+                    actual = step.integration_time_us
+                    if actual <= clean_lo + 1e-6 or actual >= bad_hi - 1e-6:
+                        if not step.saturated and actual > clean_lo and actual < bad_hi - 1e-6:
+                            clean_step = step
+                            clean_lo = actual
+                        break
+                    if step.saturated:
+                        bad_hi = actual
+                    else:
+                        clean_step = step
+                        clean_lo = actual
+
+            if clean_step.bad_fraction > max_bad_f:
+                tag_summary = {k.name: v for k, v in clean_step.special_pixels.items()}
+                raise RuntimeError(
+                    f"Best unsaturated integration time ({clean_lo:g} us) still has "
+                    f"bad_fraction={clean_step.bad_fraction:.4g} > "
+                    f"max_bad_fraction={max_bad_f:g} (special_pixels={tag_summary})."
+                )
+
+            min_floor = min(lo_bound, clean_lo)
+            raw_final = max(min_floor, clean_lo - margin_f)
+            snapped = math.floor((raw_final / step_f) + 1e-9) * step_f
+            final_us = min(raw_final, max(min_floor, snapped))
+            if apply:
+                if last_actual_us is None or abs(last_actual_us - final_us) > 1e-6:
+                    _write_us(final_us)
+                if orig_fps > 0.0 and self.frame_rate < orig_fps - 1e-3:
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", UserWarning)
+                        self.frame_rate = orig_fps
+            else:
+                restoring = True
+                _restore_original(swallow_errors=False)
+
+            return (final_us, report)
+        except BaseException:
+            if not restoring:
+                _restore_original(swallow_errors=True)
+            raise
 
     def calibration_collections(self) -> list[dict]:
         """List all calibration collections stored on the camera.

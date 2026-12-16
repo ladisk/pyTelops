@@ -311,3 +311,143 @@ class TestLiveReferenceCLI:
         ):
             main(["live", "--edge-percentile", "100"])
         cls.assert_not_called()
+
+
+class TestIntegrationCLI:
+    """Tests for `pytelops integration` and `--find-max`."""
+
+    def test_read_current_integration_time_text_and_json(self, capsys):
+        import json
+
+        mock_cam = MagicMock()
+        mock_cam.integration_time = 125.5
+        with patch("pyTelops.camera.Camera") as cls:
+            cls.return_value.__enter__ = MagicMock(return_value=mock_cam)
+            cls.return_value.__exit__ = MagicMock(return_value=False)
+            assert main(["integration", "--ip", "169.254.1.10"]) == 0
+        cls.assert_called_once_with(ip="169.254.1.10")
+        assert "125.5" in capsys.readouterr().out
+
+        with patch("pyTelops.camera.Camera") as cls:
+            cls.return_value.__enter__ = MagicMock(return_value=mock_cam)
+            cls.return_value.__exit__ = MagicMock(return_value=False)
+            assert main(["integration", "--json"]) == 0
+        data = json.loads(capsys.readouterr().out)
+        assert data == {"integration_time_us": 125.5}
+
+    def test_find_max_text_and_json_output(self, capsys):
+        import json
+
+        from pyTelops import IntegrationProbeStep, SpecialPixel
+
+        steps = [
+            IntegrationProbeStep(
+                integration_time_us=100.0,
+                max_count=42000,
+                special_pixels={},
+                bad_fraction=0.0,
+                saturated=False,
+                n_frames=5,
+            ),
+            IntegrationProbeStep(
+                integration_time_us=200.0,
+                max_count=65535,
+                special_pixels={SpecialPixel.SATURATED: 12},
+                bad_fraction=0.015,
+                saturated=True,
+                n_frames=5,
+            ),
+        ]
+        mock_cam = MagicMock()
+        mock_cam.max_unsaturated_integration_time.return_value = (145.0, steps)
+
+        with patch("pyTelops.camera.Camera") as cls:
+            cls.return_value.__enter__ = MagicMock(return_value=mock_cam)
+            cls.return_value.__exit__ = MagicMock(return_value=False)
+            rc = main(
+                [
+                    "integration",
+                    "--find-max",
+                    "--start",
+                    "100",
+                    "--stop",
+                    "500",
+                    "--step",
+                    "2.5",
+                    "--max-bad-fraction",
+                    "0.01",
+                    "--frames",
+                    "3",
+                    "--margin",
+                    "5.0",
+                    "--settle",
+                    "0.5",
+                    "--no-apply",
+                ]
+            )
+        assert rc == 0
+        mock_cam.max_unsaturated_integration_time.assert_called_once_with(
+            start_us=100.0,
+            stop_us=500.0,
+            step_us=2.5,
+            max_bad_fraction=0.01,
+            n_frames=3,
+            margin_us=5.0,
+            settle_s=0.5,
+            apply=False,
+        )
+        out = capsys.readouterr().out
+        assert "145" in out
+        assert "not applied" in out
+        assert "SATURATED=12" in out
+
+        with patch("pyTelops.camera.Camera") as cls:
+            cls.return_value.__enter__ = MagicMock(return_value=mock_cam)
+            cls.return_value.__exit__ = MagicMock(return_value=False)
+            rc = main(["integration", "--find-max", "--json"])
+        assert rc == 0
+        payload = json.loads(capsys.readouterr().out)
+        assert payload["integration_time_us"] == 145.0
+        assert len(payload["steps"]) == 2
+        assert payload["steps"][1]["special_pixels"] == {"SATURATED": 12}
+        assert payload["steps"][1]["saturated"] is True
+
+    @pytest.mark.parametrize(
+        "bad_argv",
+        [
+            ["integration", "--find-max", "--step", "0"],
+            ["integration", "--find-max", "--step", "-1"],
+            ["integration", "--find-max", "--step", "nan"],
+            ["integration", "--find-max", "--frames", "0"],
+            ["integration", "--find-max", "--max-bad-fraction", "-0.1"],
+            ["integration", "--find-max", "--max-bad-fraction", "1.5"],
+            ["integration", "--find-max", "--margin", "-5"],
+            ["integration", "--find-max", "--settle", "-0.1"],
+            ["integration", "--find-max", "--start", "0"],
+            ["integration", "--find-max", "--stop", "-10"],
+            ["integration", "--find-max", "--start", "200", "--stop", "100"],
+        ],
+    )
+    def test_find_max_bad_args_exit_2_before_connecting(self, bad_argv, capsys):
+        with patch("pyTelops.camera.Camera") as cls:
+            rc = main(bad_argv)
+        assert rc == 2
+        cls.assert_not_called()
+        assert "Error:" in capsys.readouterr().err
+
+    @pytest.mark.parametrize(
+        "exc",
+        [
+            RuntimeError("Already saturated at start_us=200 us"),
+            ValueError("requires a calibrated mode"),
+        ],
+    )
+    def test_find_max_search_error_exits_1(self, exc, capsys):
+        mock_cam = MagicMock()
+        mock_cam.max_unsaturated_integration_time.side_effect = exc
+        with patch("pyTelops.camera.Camera") as cls:
+            cls.return_value.__enter__ = MagicMock(return_value=mock_cam)
+            cls.return_value.__exit__ = MagicMock(return_value=False)
+            rc = main(["integration", "--find-max"])
+        assert rc == 1
+        assert str(exc) in capsys.readouterr().err
