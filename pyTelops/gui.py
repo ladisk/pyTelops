@@ -92,6 +92,9 @@ REF_EDGE_ALPHA = 0.6
 REF_BOX_COLOR = (255, 0, 255)
 REF_EDGE_PERCENTILE = 90.0
 
+# Non-finite (saturated / special) pixels rendered in distinct cyan-teal
+NAN_PIXEL_COLOR = (0, 220, 220)
+
 
 def _sanitize_non_finite(img: np.ndarray, *, dtype: Any = np.float32) -> np.ndarray:
     """Return *img* as *dtype* with non-finite pixels replaced by the finite median (or 0.0)."""
@@ -950,7 +953,7 @@ class LiveView:
             colored = self.lut[img16.ravel()].reshape(self.img_height, self.width, 3)
             if not all_finite:
                 colored = colored.copy()
-                colored[~finite] = (0, 0, 0)
+                colored[~finite] = NAN_PIXEL_COLOR
 
             # Focus assist
             if self.peaking_on.get():
