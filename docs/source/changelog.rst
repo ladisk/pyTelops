@@ -14,6 +14,14 @@ Version 0.3.2
   summary when frames are missing (including chunk numbers), even with
   ``verbose=False``, and silences expected ``pyGigEVision.gvsp`` warnings
   during the jumbo-packet size probe (issue #51).
+- **Fixed:** ``connect()``, ``wait_until_ready()``, readiness checks, setting
+  changes that trigger a calibration reload (``integration_time``,
+  ``resolution``, ``calibration_mode``), ``start_stream()``, and
+  ``acquisition_start()`` now wait or retry through transient ``GENERIC_ERROR``
+  and ``BUSY`` responses and calibration/correction TDC flags
+  (``TDC_WAITING_FOR_CAL_INIT``, ``TDC_WAITING_FOR_CAL_DATA``,
+  ``TDC_WAITING_FOR_IMAGE_CORRECTION``) instead of failing while the camera is
+  reloading a calibration (issue #46).
 - **Fixed:** ``Camera.nuc()`` now treats temporary ``BUSY`` (``0x8007``) and
   ``GENERIC_ERROR`` (``0x8FFF``) GVCP replies while polling
   ``REG_DEVICE_NOT_READY`` as not ready yet instead of aborting the NUC. Other
