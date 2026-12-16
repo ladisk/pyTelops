@@ -11,12 +11,12 @@ from __future__ import annotations
 import contextlib
 import io
 import logging
+import math
 import os
 import socket
 import struct
 import sys
 import time
-from collections.abc import Callable
 from pathlib import Path
 
 from pyGigEVision import GVCPClient, GVCPError
@@ -163,6 +163,29 @@ def check_adapters(sysfs_root="/sys", host_ipv4=_host_ipv4):
     return results
 
 
+def _validate_wait(wait: float) -> float:
+    if isinstance(wait, bool) or not isinstance(wait, (int, float)):
+        raise ValueError("wait must be a non-negative finite number")
+    val = float(wait)
+    if not math.isfinite(val) or val < 0.0:
+        raise ValueError("wait must be a non-negative finite number")
+    return val
+
+
+def _adapters_link_up(checks: list[dict]) -> bool | None:
+    """Return whether any adapter check reports carrier up, or ``None`` if unknown."""
+    adapter_checks = [
+        c for c in checks if c.get("name") == "adapters" or c.get("name", "").startswith("adapter ")
+    ]
+    if not adapter_checks:
+        return None
+    if any(
+        c.get("name") == "adapters" and c.get("status") in ("skip", "fail") for c in adapter_checks
+    ):
+        return None
+    return any("carrier up" in c.get("detail", "") for c in adapter_checks)
+
+
 def check_rmem(path="/proc/sys/net/core/rmem_max"):
     if not _is_linux():
         return _chk("rmem_max", "skip", "Linux only")
@@ -223,28 +246,121 @@ def check_arp(ctx, arp_path="/proc/net/arp"):
 # -------------------------------------------------------------- camera checks
 
 
-def check_discovery(ctx, ip=None):
-    cams = discover()
-    if ip:
-        match = [c for c in cams if c.get("ip") == ip]
-        ctx["ip"] = ip
-    else:
-        match = cams
-    if not match:
+def _discovery_miss_fix(
+    ip: str | None,
+    other_ips: list[str],
+    *,
+    wait: float,
+    link_up: bool | None,
+) -> str:
+    if ip and other_ips:
+        found = ", ".join(other_ips)
+        boot_hint = (
+            ", or retry with pytelops doctor --wait if it is still booting" if wait == 0.0 else ""
+        )
+        return (
+            f"another Telops camera replied at {found}; a camera's link-local IP can change "
+            f"after a reboot or power cycle, so omit --ip or pass the new IP{boot_hint}"
+        )
+    if link_up is False:
+        wait_hint = " (or run pytelops doctor --wait)" if wait == 0.0 else ""
+        return (
+            "check the Ethernet cable, USB adapter, and camera power (use a direct cable, "
+            "not a wall socket); if the camera was switched on recently, wait 1-2 minutes "
+            f"for it to boot{wait_hint} rather than power-cycling"
+        )
+    wait_cmd = (
+        "run pytelops doctor again (or pytelops doctor --wait)"
+        if wait == 0.0
+        else "run pytelops doctor again"
+    )
+    return (
+        f"if the camera was switched on recently, wait 1-2 minutes for it to boot and "
+        f"{wait_cmd} (power-cycling restarts boot and cooldown); otherwise use a direct "
+        "cable (not a wall socket) and stop any VPN; if it was already running and stopped "
+        "responding, power-cycle the camera (its IP changes after a power cycle)"
+    )
+
+
+def check_discovery(ctx, ip=None, *, wait: float = 0.0, link_up: bool | None = None):
+    """Discover a Telops camera and populate ``ctx`` with its metadata.
+
+    Parameters
+    ----------
+    ctx : dict
+        Shared diagnostic context updated in place with camera metadata.
+    ip : str or None, optional
+        Specific camera IP to wait for. Defaults to the first discovered camera.
+    wait : float, optional
+        Maximum seconds to retry discovery while a camera boots. Default is 0
+        (single discovery attempt).
+    link_up : bool or None, optional
+        Whether any host Ethernet adapter reports carrier up, or ``None`` if
+        unknown. Used to tailor remediation hints when discovery finds nothing.
+    """
+    wait = _validate_wait(wait)
+    start = time.monotonic()
+    deadline = start + wait
+    attempts = 0
+    other_ips: list[str] = []
+    match: list[dict] = []
+
+    while True:
+        if wait == 0.0:
+            attempts += 1
+            cams = discover()
+            probe_elapsed = 0.0
+        else:
+            probe_start = time.monotonic()
+            remaining = deadline - probe_start
+            if attempts > 0 and remaining <= 0.0:
+                break
+            if attempts == 0 and remaining <= 0.0:
+                remaining = wait
+            attempts += 1
+            cams = discover(timeout=min(2.0, remaining))
+            probe_elapsed = time.monotonic() - probe_start
         if ip:
+            match = [c for c in cams if c.get("ip") == ip]
+            for c in cams:
+                cip = c.get("ip")
+                if cip and cip != ip and cip not in other_ips:
+                    other_ips.append(cip)
+        else:
+            match = cams
+        if match or wait == 0.0:
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            break
+        if remaining > 2.0:
+            time.sleep(min(2.0, remaining - 2.0))
+            if time.monotonic() >= deadline:
+                break
+        elif probe_elapsed < 0.2:
+            time.sleep(min(0.5, remaining))
+            if time.monotonic() >= deadline:
+                break
+
+    ctx["_discovery_attempts"] = attempts
+    if ip:
+        ctx["ip"] = ip
+    if not match:
+        fix = _discovery_miss_fix(ip, other_ips, wait=wait, link_up=link_up)
+        if ip:
+            extra = f" (found {', '.join(other_ips)})" if other_ips else ""
             return _chk(
                 "discovery",
                 "fail",
-                f"{ip} did not answer the discovery broadcast; probing it directly",
-                "check the cable and the VPN, power-cycle the camera (its IP changes after a power cycle)",
+                f"{ip} did not answer the discovery broadcast{extra}; probing it directly",
+                fix,
             )
-        return _chk(
-            "discovery",
-            "fail",
-            "no Telops camera found",
-            "use a direct cable, not a wall socket; stop any VPN; if the link is up and "
-            "nothing is found, power-cycle the camera (its IP changes after a power cycle)",
+        detail = (
+            f"no Telops camera found after waiting {wait:g} s"
+            if wait > 0.0
+            else "no Telops camera found"
         )
+        return _chk("discovery", "fail", detail, fix)
     cam = match[0]
     ctx.update(
         ip=cam.get("ip"),
@@ -481,25 +597,61 @@ def run_doctor(
     sysfs_root="/sys",
     rmem_path="/proc/sys/net/core/rmem_max",
     arp_path="/proc/net/arp",
+    wait: float = 0.0,
 ):
-    """Run all checks. Returns ``(checks, camera)``."""
+    """Run all checks and return ``(checks, camera)``.
+
+    Parameters
+    ----------
+    ip : str or None, optional
+        Camera IP address to target. Defaults to the first discovered camera.
+    stream : bool, optional
+        Connect to the camera and test live frame delivery (changes camera
+        state).
+    frames : int, optional
+        Number of frames to receive when ``stream`` is True.
+    sysfs_root : str, optional
+        Path to the sysfs root used by adapter checks.
+    rmem_path : str, optional
+        Path to ``rmem_max`` used by the UDP receive buffer check.
+    arp_path : str, optional
+        Path to the ARP table used by the ARP check.
+    wait : float, optional
+        Maximum seconds to retry discovery while a camera boots. Default is 0
+        (single discovery attempt).
+    """
+    wait = _validate_wait(wait)
     ctx: dict = {}
     checks: list[dict] = []
 
     def add(res):
-        checks.extend(res if isinstance(res, list) else [res])
+        items = res if isinstance(res, list) else [res]
+        checks.extend(items)
+        return items
 
-    steps: list[tuple[str, Callable]] = [
-        ("adapters", lambda: check_adapters(sysfs_root)),
-        ("rmem_max", lambda: check_rmem(rmem_path)),
-        ("discovery", lambda: check_discovery(ctx, ip)),
-        ("route", lambda: check_route(ctx)),
-        ("probe", lambda: check_probe(ctx, stream)),
-        ("arp", lambda: check_arp(ctx, arp_path)),
-    ]
     with _quiet():
-        for name, fn in steps:
-            add(_safe(name, fn))
+        adapter_start = len(checks)
+        adapter_checks = add(_safe("adapters", check_adapters, sysfs_root))
+        adapter_end = len(checks)
+
+        add(_safe("rmem_max", check_rmem, rmem_path))
+
+        link_up = _adapters_link_up(adapter_checks)
+        discovery_res = add(
+            _safe(
+                "discovery",
+                lambda: check_discovery(ctx, ip, wait=wait, link_up=link_up),
+            )
+        )[0]
+
+        if wait > 0.0 and discovery_res["status"] in ("ok", "warn"):
+            refreshed = _safe("adapters", check_adapters, sysfs_root)
+            refreshed_items = refreshed if isinstance(refreshed, list) else [refreshed]
+            checks[adapter_start:adapter_end] = refreshed_items
+
+        add(_safe("route", check_route, ctx))
+        add(_safe("probe", check_probe, ctx, stream))
+        add(_safe("arp", check_arp, ctx, arp_path))
         if stream:
             add(_safe("stream", check_stream, ctx, frames))
         else:

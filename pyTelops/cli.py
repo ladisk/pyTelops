@@ -18,7 +18,18 @@ Usage::
 from __future__ import annotations
 
 import argparse
+import math
 import sys
+
+
+def _non_negative_finite_float(value: str) -> float:
+    try:
+        parsed = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid float value: {value!r}") from exc
+    if not math.isfinite(parsed) or parsed < 0.0:
+        raise argparse.ArgumentTypeError("must be a non-negative finite number")
+    return parsed
 
 
 def cmd_discover(args: argparse.Namespace) -> int:
@@ -179,7 +190,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
     from . import doctor
 
-    checks, camera = doctor.run_doctor(ip=args.ip, stream=args.stream, frames=args.frames)
+    checks, camera = doctor.run_doctor(
+        ip=args.ip, stream=args.stream, frames=args.frames, wait=args.wait
+    )
     if args.json:
         print(json.dumps(doctor.report_dict(checks, camera), separators=(",", ":")))
     else:
@@ -246,6 +259,15 @@ def main(argv: list[str] | None = None) -> int:
         "--stream", action="store_true", help="Connect and test frame delivery (changes state)"
     )
     p_doc.add_argument("--frames", type=int, default=20, help="Frames for --stream (default 20)")
+    p_doc.add_argument(
+        "--wait",
+        nargs="?",
+        type=_non_negative_finite_float,
+        const=60.0,
+        default=0.0,
+        metavar="SECONDS",
+        help="Retry discovery for up to SECONDS while the camera boots (default 60 when flag is given without a value)",
+    )
 
     # mcp
     p_mcp = sub.add_parser("mcp", help="Run the MCP server on stdio (requires the mcp extra)")

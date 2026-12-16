@@ -95,6 +95,32 @@ class TestAdapters:
         (res,) = self.run(tmp_path)
         assert res["status"] == "skip"
 
+    def test_adapters_link_up_helper(self):
+        assert doctor._adapters_link_up([]) is None
+        assert doctor._adapters_link_up([doctor._chk("adapters", "skip", "Linux only")]) is None
+        assert (
+            doctor._adapters_link_up(
+                [doctor._chk("adapter enp1", "ok", "on r8152, carrier up, mtu 1500")]
+            )
+            is True
+        )
+        assert (
+            doctor._adapters_link_up(
+                [doctor._chk("adapter eth9", "ok", "on ?, carrier down, mtu 1500, link-local")]
+            )
+            is False
+        )
+        assert (
+            doctor._adapters_link_up(
+                [
+                    doctor._chk(
+                        "adapters", "warn", "no interface with a link-local address or carrier"
+                    )
+                ]
+            )
+            is False
+        )
+
 
 class TestRmem:
     def test_low_warns(self, tmp_path, linux):
@@ -175,6 +201,183 @@ class TestDiscovery:
         with patch.object(doctor, "discover", return_value=[CAM]):
             res = doctor.check_discovery(ctx, ip="169.254.9.9")
         assert res["status"] == "fail" and ctx["ip"] == "169.254.9.9"
+        assert "169.254.1.1" in res["fix"]
+        assert "link-local IP" in res["fix"]
+        assert "--wait" in res["fix"]
+
+    @pytest.mark.parametrize("link_up", [True, None])
+    def test_none_fix_leads_with_boot_wait_when_link_up_or_unknown(self, link_up):
+        with patch.object(doctor, "discover", return_value=[]):
+            res = doctor.check_discovery({}, link_up=link_up)
+        assert res["status"] == "fail"
+        fix = res["fix"]
+        assert "wait 1-2 minutes" in fix
+        assert "--wait" in fix
+        assert "power-cycle" in fix
+        assert fix.index("wait 1-2 minutes") < fix.index("power-cycle")
+
+    def test_none_fix_leads_with_cable_and_power_when_link_down(self):
+        with patch.object(doctor, "discover", return_value=[]):
+            res = doctor.check_discovery({}, link_up=False)
+        assert res["status"] == "fail"
+        fix = res["fix"]
+        assert "Ethernet cable" in fix and "camera power" in fix
+        assert "wait 1-2 minutes" in fix
+        assert fix.index("Ethernet cable") < fix.index("wait 1-2 minutes")
+
+    def test_wait_retries_and_stops_early_when_camera_appears(self, capsys):
+        clock = [0.0]
+        sleeps = []
+        timeouts = []
+        replies = [[], [], [CAM]]
+
+        def fake_discover(*, timeout=2.0):
+            timeouts.append(timeout)
+            clock[0] += 0.5
+            return replies.pop(0)
+
+        def fake_sleep(dt):
+            sleeps.append(dt)
+            clock[0] += dt
+
+        ctx = {}
+        with (
+            patch.object(doctor, "discover", side_effect=fake_discover),
+            patch.object(doctor.time, "monotonic", side_effect=lambda: clock[0]),
+            patch.object(doctor.time, "sleep", side_effect=fake_sleep),
+        ):
+            res = doctor.check_discovery(ctx, wait=20.0)
+
+        assert res["status"] == "ok"
+        assert ctx["ip"] == CAM["ip"]
+        assert ctx["_discovery_attempts"] == 3
+        assert timeouts == [2.0, 2.0, 2.0]
+        assert sleeps == [2.0, 2.0]
+        assert capsys.readouterr().out == ""
+
+    def test_wait_respects_deadline_and_fails(self):
+        clock = [0.0]
+        timeouts = []
+        sleeps = []
+
+        def fake_discover(*, timeout=2.0):
+            timeouts.append(timeout)
+            clock[0] += timeout
+            return []
+
+        def fake_sleep(dt):
+            sleeps.append(dt)
+            clock[0] += dt
+
+        with (
+            patch.object(doctor, "discover", side_effect=fake_discover),
+            patch.object(doctor.time, "monotonic", side_effect=lambda: clock[0]),
+            patch.object(doctor.time, "sleep", side_effect=fake_sleep),
+        ):
+            res = doctor.check_discovery({}, wait=5.0, link_up=True)
+
+        assert res["status"] == "fail"
+        assert timeouts == [2.0, 2.0]
+        assert sleeps == [1.0]
+        assert clock[0] == pytest.approx(5.0)
+
+    def test_wait_short_remaining_runs_final_probe_instead_of_sleeping(self):
+        clock = [0.0]
+        timeouts = []
+        sleeps = []
+        replies = [[], [CAM]]
+
+        def fake_discover(*, timeout=2.0):
+            timeouts.append(timeout)
+            clock[0] += timeout
+            return replies.pop(0)
+
+        def fake_sleep(dt):
+            sleeps.append(dt)
+            clock[0] += dt
+
+        ctx = {}
+        with (
+            patch.object(doctor, "discover", side_effect=fake_discover),
+            patch.object(doctor.time, "monotonic", side_effect=lambda: clock[0]),
+            patch.object(doctor.time, "sleep", side_effect=fake_sleep),
+        ):
+            res = doctor.check_discovery(ctx, wait=3.0, link_up=True)
+
+        assert res["status"] == "ok"
+        assert ctx["ip"] == CAM["ip"]
+        assert timeouts == [2.0, 1.0]
+        assert sleeps == []
+        assert clock[0] == pytest.approx(3.0)
+
+    def test_wait_never_passes_non_positive_timeout_on_clock_race(self):
+        # Monotonic readings:
+        # 0.0 (start) -> 0.0 (probe_start #1) -> 2.0 (probe_elapsed #1)
+        # -> 2.5 (post-probe remaining=0.5 <= 2.0, skip sleep)
+        # -> 3.1 (probe_start #2: clock raced past deadline=3.0 -> must break!)
+        ticks = iter([0.0, 0.0, 2.0, 2.5, 3.1])
+        timeouts = []
+
+        def fake_discover(*, timeout=2.0):
+            timeouts.append(timeout)
+            return []
+
+        with (
+            patch.object(doctor, "discover", side_effect=fake_discover),
+            patch.object(doctor.time, "monotonic", side_effect=lambda: next(ticks)),
+            patch.object(doctor.time, "sleep") as mock_sleep,
+        ):
+            res = doctor.check_discovery({}, wait=3.0)
+
+        assert res["status"] == "fail"
+        assert timeouts == [2.0]
+        assert all(t > 0.0 for t in timeouts)
+        mock_sleep.assert_not_called()
+
+    def test_wait_with_ip_waits_for_target_and_reports_other_ips_on_timeout(self):
+        target_cam = dict(CAM, ip="169.254.9.9")
+        clock = [0.0]
+        replies = [[CAM], [CAM, target_cam]]
+
+        def fake_discover(*, timeout=2.0):
+            clock[0] += 0.5
+            return replies.pop(0)
+
+        ctx = {}
+        with (
+            patch.object(doctor, "discover", side_effect=fake_discover),
+            patch.object(doctor.time, "monotonic", side_effect=lambda: clock[0]),
+            patch.object(
+                doctor.time, "sleep", side_effect=lambda dt: clock.__setitem__(0, clock[0] + dt)
+            ),
+        ):
+            res = doctor.check_discovery(ctx, ip="169.254.9.9", wait=10.0)
+        assert res["status"] == "ok"
+        assert ctx["ip"] == "169.254.9.9"
+
+        # Now target never appears while another camera replies.
+        clock[0] = 0.0
+        with (
+            patch.object(
+                doctor,
+                "discover",
+                side_effect=lambda *, timeout=2.0: (
+                    clock.__setitem__(0, clock[0] + timeout) or [CAM]
+                ),
+            ),
+            patch.object(doctor.time, "monotonic", side_effect=lambda: clock[0]),
+            patch.object(
+                doctor.time, "sleep", side_effect=lambda dt: clock.__setitem__(0, clock[0] + dt)
+            ),
+        ):
+            res = doctor.check_discovery({}, ip="169.254.9.9", wait=3.0)
+        assert res["status"] == "fail"
+        assert "169.254.1.1" in res["fix"]
+
+    @pytest.mark.parametrize("bad_wait", [-1, -0.1, float("nan"), float("inf"), float("-inf")])
+    def test_rejects_invalid_wait(self, bad_wait):
+        with pytest.raises(ValueError, match="non-negative finite"):
+            doctor.check_discovery({}, wait=bad_wait)
 
 
 def ip_int(ip):
@@ -401,6 +604,97 @@ class TestRunAndReport:
         assert names["discovery"] == "fail" and names["probe"] == "skip"
         assert camera["ip"] is None
 
+    def test_run_doctor_wait_refreshes_stale_adapter_warning(self, tmp_path, linux):
+        net = make_nic(tmp_path, "enp1", carrier="0")
+        rm = tmp_path / "rmem"
+        rm.write_text("16777216")
+        arp = tmp_path / "arp"
+        arp.write_text(TestRouteAndArp.HDR + "169.254.1.1 0x1 0x2 aa:bb:cc:dd:ee:ff * enp1\n")
+
+        clock = [0.0]
+        calls = [0]
+        booted = [False]
+
+        def fake_discover_boot(*, timeout=2.0):
+            calls[0] += 1
+            clock[0] += 0.5
+            if calls[0] == 1:
+                return []
+            (net / "carrier").write_text("1\n")
+            booted[0] = True
+            return [CAM]
+
+        def fake_host_ipv4():
+            return {"enp1": ["169.254.1.2"]} if booted[0] else {}
+
+        client = fake_client(IDLE)
+        with (
+            patch.object(doctor, "discover", side_effect=fake_discover_boot),
+            patch.object(doctor, "_host_ipv4", side_effect=fake_host_ipv4),
+            patch.object(doctor, "_find_local_ip_for", return_value="169.254.1.2"),
+            patch.object(doctor, "GVCPClient", return_value=client),
+            patch.object(doctor.time, "monotonic", side_effect=lambda: clock[0]),
+            patch.object(
+                doctor.time,
+                "sleep",
+                side_effect=lambda dt: clock.__setitem__(0, clock[0] + dt),
+            ),
+        ):
+            checks, camera = doctor.run_doctor(
+                sysfs_root=str(tmp_path), rmem_path=str(rm), arp_path=str(arp), wait=10.0
+            )
+
+        assert doctor.exit_code(checks) == 0
+        assert camera["ip"] == "169.254.1.1"
+        assert not any(c["name"] == "adapters" for c in checks)
+        adapter_check = next(c for c in checks if c["name"] == "adapter enp1")
+        assert adapter_check["status"] == "ok" and "carrier up" in adapter_check["detail"]
+
+    def test_run_doctor_wait_refreshes_adapters_on_first_attempt_with_existing_ok_nic(
+        self, tmp_path, linux
+    ):
+        make_nic(tmp_path, "eth0", carrier="1")
+        cam_net = make_nic(tmp_path, "enp1", carrier="0")
+        rm = tmp_path / "rmem"
+        rm.write_text("16777216")
+        arp = tmp_path / "arp"
+        arp.write_text(TestRouteAndArp.HDR + "169.254.1.1 0x1 0x2 aa:bb:cc:dd:ee:ff * enp1\n")
+
+        booted = [False]
+
+        def fake_discover_first_attempt(*, timeout=2.0):
+            # Camera NIC comes up during the very first discovery window.
+            (cam_net / "carrier").write_text("1\n")
+            booted[0] = True
+            return [CAM]
+
+        def fake_host_ipv4():
+            addrs = {"eth0": ["192.168.1.10"]}
+            if booted[0]:
+                addrs["enp1"] = ["169.254.1.2"]
+            return addrs
+
+        client = fake_client(IDLE)
+        with (
+            patch.object(doctor, "discover", side_effect=fake_discover_first_attempt),
+            patch.object(doctor, "_host_ipv4", side_effect=fake_host_ipv4),
+            patch.object(doctor, "_find_local_ip_for", return_value="169.254.1.2"),
+            patch.object(doctor, "GVCPClient", return_value=client),
+        ):
+            checks, camera = doctor.run_doctor(
+                sysfs_root=str(tmp_path), rmem_path=str(rm), arp_path=str(arp), wait=10.0
+            )
+
+        assert doctor.exit_code(checks) == 0
+        assert camera["ip"] == "169.254.1.1"
+        cam_adapter = next(c for c in checks if c["name"] == "adapter enp1")
+        assert cam_adapter["status"] == "ok" and "carrier up" in cam_adapter["detail"]
+
+    @pytest.mark.parametrize("bad_wait", [-1, float("nan"), float("inf")])
+    def test_run_doctor_rejects_invalid_wait(self, bad_wait):
+        with pytest.raises(ValueError, match="non-negative finite"):
+            doctor.run_doctor(wait=bad_wait)
+
 
 class TestCLI:
     def patched(self, checks, camera=None):
@@ -430,7 +724,7 @@ class TestCLI:
     def test_args_forwarded(self):
         with self.patched([doctor._chk("x", "ok")]) as m:
             assert main(["doctor", "--ip", "1.2.3.4", "--stream", "--frames", "7"]) == 0
-        m.assert_called_once_with(ip="1.2.3.4", stream=True, frames=7)
+        m.assert_called_once_with(ip="1.2.3.4", stream=True, frames=7, wait=0.0)
 
     def test_json_silent_with_prints_inside(self, capsys):
         def noisy(**kw):

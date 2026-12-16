@@ -146,6 +146,24 @@ class TestDoctorCLI:
             assert main(["doctor"]) == 1
         assert "[WARN] rmem_max: low -> fix: sudo sysctl" in capsys.readouterr().out
 
+    def test_doctor_wait_flag_defaults_to_60(self):
+        checks = [{"name": "discovery", "status": "ok", "detail": "ok", "fix": ""}]
+        with patch("pyTelops.doctor.run_doctor", return_value=(checks, {})) as run:
+            assert main(["doctor", "--wait"]) == 0
+        run.assert_called_once_with(ip=None, stream=False, frames=20, wait=60.0)
+
+    def test_doctor_wait_explicit_seconds(self):
+        checks = [{"name": "discovery", "status": "ok", "detail": "ok", "fix": ""}]
+        with patch("pyTelops.doctor.run_doctor", return_value=(checks, {})) as run:
+            assert main(["doctor", "--wait", "30"]) == 0
+        run.assert_called_once_with(ip=None, stream=False, frames=20, wait=30.0)
+
+    @pytest.mark.parametrize("bad_wait", ["-1", "nan", "inf"])
+    def test_doctor_wait_rejects_invalid(self, bad_wait):
+        with pytest.raises(SystemExit) as exc:
+            main(["doctor", "--wait", bad_wait])
+        assert exc.value.code == 2
+
 
 class TestMcpCommand:
     def test_parser_accepts_options(self):

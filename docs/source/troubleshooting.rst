@@ -13,6 +13,7 @@ check and tells you the fix for each problem.
 .. code-block:: bash
 
    pytelops doctor
+   pytelops doctor --wait
    pytelops doctor --json
    pytelops doctor --ip 169.254.1.10 --stream --frames 50
 
@@ -26,6 +27,12 @@ It checks:
 - Camera state, read without control: TDC status, readiness, stream
   channel, and whether another application holds control.
 - The ARP entry for the camera (Linux).
+
+Add ``--wait`` (or ``--wait SECONDS``, default 60) right after switching the
+camera on. A freshly powered-on camera needs 1 to 2 minutes to boot before it
+answers discovery; ``--wait`` polls discovery until the camera appears instead
+of failing while it is still booting. Do not power-cycle a camera that was just
+switched on, because power-cycling restarts the boot and cooldown sequence.
 
 Add ``--stream`` to connect and receive ``--frames`` frames (default 20). This
 changes camera state. The command connects, applies the pyTelops defaults,
@@ -65,6 +72,9 @@ unreachable.
   does not get there.
 - Do not reuse an old camera IP. The link-local IP changes after every power
   cycle. Run ``pytelops discover`` again.
+- If the camera was switched on recently, wait 1 to 2 minutes for it to finish
+  booting and run ``pytelops doctor`` again (or ``pytelops doctor --wait``).
+  Power-cycling during boot restarts the boot and cooldown sequence.
 - If discovery found the camera before and now finds nothing with the link
   up, the camera can be hung. Power-cycle the camera.
 - Confirm the camera has a link-local address (``169.254.x.x``) and
