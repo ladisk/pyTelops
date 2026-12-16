@@ -134,6 +134,44 @@ class TestLiveSignals:
         assert errors == []
         mock_cam.live_view.assert_called_once()
 
+    def test_live_forwards_default_packet_delay_none(self):
+        mock_cam = MagicMock()
+        with patch("pyTelops.camera.Camera") as cls:
+            cls.return_value.__enter__ = MagicMock(return_value=mock_cam)
+            cls.return_value.__exit__ = MagicMock(return_value=False)
+            assert main(["live"]) == 0
+        mock_cam.live_view.assert_called_once_with(
+            colormap="inferno",
+            scale=2,
+            reference=None,
+            boxes=[],
+            edge_percentile=90.0,
+            packet_delay=None,
+        )
+
+    @pytest.mark.parametrize("delay", [0, 2000])
+    def test_live_forwards_explicit_packet_delay(self, delay):
+        mock_cam = MagicMock()
+        with patch("pyTelops.camera.Camera") as cls:
+            cls.return_value.__enter__ = MagicMock(return_value=mock_cam)
+            cls.return_value.__exit__ = MagicMock(return_value=False)
+            assert main(["live", "--packet-delay", str(delay)]) == 0
+        mock_cam.live_view.assert_called_once_with(
+            colormap="inferno",
+            scale=2,
+            reference=None,
+            boxes=[],
+            edge_percentile=90.0,
+            packet_delay=delay,
+        )
+
+    def test_live_rejects_negative_packet_delay_before_connecting(self, capsys):
+        with patch("pyTelops.camera.Camera") as cls:
+            rc = main(["live", "--packet-delay", "-1"])
+        assert rc == 2
+        cls.assert_not_called()
+        assert "--packet-delay" in capsys.readouterr().err
+
     def test_setup_linux_mentions_usb_adapters(self, capsys):
         with patch("platform.system", return_value="Linux"):
             assert main(["setup"]) == 0

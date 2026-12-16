@@ -2335,6 +2335,14 @@ class Camera:
         finally:
             self.acquisition_stop()
 
+    def _process_raw_frame(self, raw: np.ndarray, strip_header: bool, convert: bool) -> np.ndarray:
+        """Apply optional calibration conversion or header stripping to a raw frame."""
+        if convert:
+            return self._apply_calibration(raw)
+        if strip_header:
+            return self._strip_headers(raw)
+        return raw
+
     def read_frame(
         self,
         timeout: float = 0.0,
@@ -2425,11 +2433,75 @@ class Camera:
 
         if frame is None:
             return None
-        if convert:
-            frame = self._apply_calibration(frame)
-        elif strip_header:
-            frame = self._strip_headers(frame)
-        return frame
+        return self._process_raw_frame(frame, strip_header, convert)
+
+    def read_frame_with_info(
+        self,
+        timeout: float = 0.0,
+        strip_header: bool = True,
+        convert: bool = True,
+        latest: bool = False,
+    ) -> tuple[np.ndarray, dict] | None:
+        """Pop one frame and its GVSP metadata dict from the acquisition queue.
+
+        Behaves like :meth:`read_frame`, but also returns the per-frame
+        delivery metadata reported by the GVSP receiver (such as ``complete``,
+        ``block_id``, ``timestamp``, and ``missing_packets``).
+
+        Parameters
+        ----------
+        timeout : float, optional
+            Seconds to wait for a frame. ``0.0`` (default) returns
+            immediately with whatever is queued, or ``None`` if empty.
+            Use a small positive value (e.g. ``0.1``) to block briefly.
+        strip_header : bool, optional
+            Remove the two Telops metadata rows. Default ``True``. When
+            ``convert=True`` the headers are consumed by the calibration
+            step regardless of this flag.
+        convert : bool, optional
+            Convert pixel values to physical units using the per-frame
+            header coefficients. Set ``False`` to get raw uint16 counts.
+            Default ``True``.
+        latest : bool, optional
+            When ``True``, drain the queue and return only the newest
+            ``(frame, info)`` pair, discarding stale ones. When ``False``
+            (default), return frames in order.
+
+        Returns
+        -------
+        tuple of (numpy.ndarray, dict) or None
+            ``(frame, info)`` where *frame* is a 2-D array of shape
+            ``(H, W)`` (float32 when ``convert=True`` in RT mode, uint16
+            otherwise) and *info* is the GVSP metadata dict. Returns
+            ``None`` if no frame was available within *timeout*.
+
+        Raises
+        ------
+        RuntimeError
+            If acquisition is not currently running.
+        """
+        if not self._acquiring:
+            raise RuntimeError(
+                "Camera acquisition not active. Call cam.acquisition_start() "
+                "or use 'with cam.acquisition():' before read_frame_with_info()."
+            )
+
+        if latest:
+            result = None
+            while True:
+                newer = self._gvsp.get_frame_with_info(timeout=0.0)
+                if newer is None:
+                    break
+                result = newer
+            if result is None and timeout > 0.0:
+                result = self._gvsp.get_frame_with_info(timeout=timeout)
+        else:
+            result = self._gvsp.get_frame_with_info(timeout=timeout)
+
+        if result is None:
+            return None
+        frame, info = result
+        return self._process_raw_frame(frame, strip_header, convert), info
 
     # ==========================================================
     # Single-shot / Batch Acquisition
@@ -5667,6 +5739,7 @@ class Camera:
         reference: str | Path | np.ndarray | None = None,
         boxes: Sequence[tuple[int, int, int, int]] = (),
         edge_percentile: float = 90.0,
+        packet_delay: int | None = None,
     ) -> None:
         """Open a live thermal image viewer window.
 
@@ -5696,6 +5769,13 @@ class Camera:
         edge_percentile : float, optional
             Gradient-magnitude percentile threshold in ``(0, 100)`` for
             extracting reference edges. Default ``90.0``.
+        packet_delay : int or None, optional
+            Inter-packet delay in camera timer ticks for live streaming.
+            When ``None`` (default) and no :attr:`packet_delay` was set on
+            the camera beforehand, the viewer starts at 1000 ticks and steps
+            up automatically if incomplete frames arrive. Pass an integer
+            (including ``0``) to fix the delay and disable adaptive step-up.
+            The camera's prior setting is restored when the viewer closes.
 
         Raises
         ------
@@ -5705,7 +5785,9 @@ class Camera:
             If the ``gui`` extra is not installed.
         ValueError
             If *reference*, *boxes*, or *edge_percentile* is invalid or does
-            not match the camera resolution.
+            not match the camera resolution, or if *packet_delay* is negative.
+        TypeError
+            If *packet_delay* is not an integer or ``None``.
         """
         from .gui import LiveView
 
@@ -5716,6 +5798,7 @@ class Camera:
             reference=reference,
             boxes=boxes,
             edge_percentile=edge_percentile,
+            packet_delay=packet_delay,
         )
         viewer.run()
 

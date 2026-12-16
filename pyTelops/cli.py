@@ -96,6 +96,14 @@ def cmd_live(args: argparse.Namespace) -> int:
     import signal
     import threading
 
+    packet_delay = getattr(args, "packet_delay", None)
+    if packet_delay is not None and packet_delay < 0:
+        print(
+            f"Error: --packet-delay must be non-negative, got {packet_delay}",
+            file=sys.stderr,
+        )
+        return 2
+
     from .camera import Camera
     from .gui import _validate_edge_percentile, load_reference, parse_box
 
@@ -123,6 +131,7 @@ def cmd_live(args: argparse.Namespace) -> int:
                 reference=reference,
                 boxes=boxes,
                 edge_percentile=edge_percentile,
+                packet_delay=packet_delay,
             )
     finally:
         for n, handler in previous.items():
@@ -283,6 +292,12 @@ def main(argv: list[str] | None = None) -> int:
         type=float,
         default=90.0,
         help="Gradient percentile threshold for reference edges (default: 90)",
+    )
+    p_live.add_argument(
+        "--packet-delay",
+        type=int,
+        default=None,
+        help="Inter-packet delay in camera timer ticks (default: auto 1000..5000)",
     )
 
     # setup

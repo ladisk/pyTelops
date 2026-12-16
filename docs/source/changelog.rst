@@ -48,6 +48,15 @@ Version 0.3.2
 - **Fixed:** ``pytelops live`` and ``cam.live_view()`` now exit cleanly on
   Ctrl-C (SIGINT), SIGTERM, and SIGHUP instead of leaving the Tk window
   stuck open (issue #52).
+- **Fixed:** ``pytelops live`` and ``cam.live_view()`` no longer blink or draw
+  solid-colour frames when packets are dropped. Incomplete frames are now
+  discarded while holding the last complete frame on screen and counting
+  dropped frames in the status bar. Live view now defaults to
+  ``packet_delay=1000`` ticks with automatic step-up (1000, 2000, 5000) when
+  incomplete frames accumulate, restores the camera's prior setting on close,
+  and accepts ``packet_delay`` / ``--packet-delay`` to override it (issue #61).
+- **Added:** ``Camera.read_frame_with_info()`` to return ``(frame, info)``
+  including GVSP delivery metadata such as ``complete`` (issue #61).
 
 Version 0.3.1
 -------------
