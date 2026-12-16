@@ -1210,7 +1210,7 @@ class TestLiveViewReferenceOverlay:
 class TestLiveViewNaNHandling:
     """Headless LiveView.update() tests for frames containing NaN special pixels."""
 
-    def test_partial_nan_frame_renders_black_with_finite_stats_and_no_warnings(self, monkeypatch):
+    def test_partial_nan_frame_renders_cyan_with_finite_stats_and_no_warnings(self, monkeypatch):
         env = _install_fake_gui(monkeypatch)
         cam = MagicMock()
         cam.resolution = (32, 16)
@@ -1247,8 +1247,8 @@ class TestLiveViewNaNHandling:
 
         frame_rgb = env["captured_arrays"][0]
         assert frame_rgb.shape == (16, 32, 3)
-        # NaN pixels are rendered black (0, 0, 0), not LUT color (100, 100, 100)
-        assert np.all(frame_rgb[nan_mask] == 0)
+        # NaN pixels are rendered with NAN_PIXEL_COLOR, not LUT color (100, 100, 100)
+        assert np.all(frame_rgb[nan_mask] == gui.NAN_PIXEL_COLOR)
         # Finite non-peaking pixels keep LUT color (100, 100, 100)
         assert tuple(frame_rgb[0, 1]) == (100, 100, 100)
 
@@ -1271,7 +1271,7 @@ class TestLiveViewNaNHandling:
             viewer.update()
         assert viewer.cursor_var.get() == f"(1,0) {temp[0, 1]:.2f} °C"
 
-    def test_all_nan_frame_renders_black_gracefully_without_warnings(self, monkeypatch):
+    def test_all_nan_frame_renders_cyan_gracefully_without_warnings(self, monkeypatch):
         env = _install_fake_gui(monkeypatch)
         cam = MagicMock()
         cam.resolution = (32, 16)
@@ -1295,7 +1295,7 @@ class TestLiveViewNaNHandling:
 
         frame_rgb = env["captured_arrays"][0]
         assert frame_rgb.shape == (16, 32, 3)
-        assert np.all(frame_rgb == 0)
+        assert np.all(frame_rgb == gui.NAN_PIXEL_COLOR)
         assert viewer._vmin == 0.0
         assert viewer._vmax == 0.0
         assert "mean=NaN" in viewer.status_var.get()
