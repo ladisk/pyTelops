@@ -428,7 +428,10 @@ def main(argv: list[str] | None = None) -> int:
         type=float,
         default=0.0,
         metavar="US",
-        help="Safety margin subtracted from the found time in microseconds (default: 0.0)",
+        help=(
+            "Safety margin subtracted from the found time in microseconds "
+            "(default: 0.0; recommend e.g. 10.0 for long runs where the scene warms up)"
+        ),
     )
     p_int.add_argument(
         "--settle",

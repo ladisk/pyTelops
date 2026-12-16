@@ -3952,7 +3952,9 @@ class Camera:
             if loaded, otherwise ``0.95 * 1e6 / frame_rate`` (or ``20000.0``
             us if frame rate is zero).
         step_us : float, optional
-            Bisection stopping resolution in microseconds. Default ``5.0``.
+            Bisection stopping resolution in microseconds. The returned
+            integration time is rounded down to a multiple of *step_us*
+            (clamped to the lower bound). Default ``5.0``.
         max_bad_fraction : float, optional
             Maximum allowed fraction of usable pixels with saturation or
             out-of-range tags, in ``[0.0, 1.0]``. Default ``0.0``.
@@ -3961,7 +3963,11 @@ class Camera:
             determines the step result. Default ``5``.
         margin_us : float, optional
             Safety margin in microseconds subtracted from the found clean
-            integration time (clamped to the lower bound). Default ``0.0``.
+            integration time before rounding down (clamped to the lower
+            bound). For long runs where the scene or specimen warms up over
+            time, setting a positive margin (for example ``10.0`` us) is
+            recommended to avoid saturation later in the measurement.
+            Default ``0.0``.
         settle_s : float, optional
             Minimum settling time in seconds enforced between every write to
             :attr:`integration_time` and after each write before grabbing
@@ -4263,7 +4269,10 @@ class Camera:
                     f"max_bad_fraction={max_bad_f:g} (special_pixels={tag_summary})."
                 )
 
-            final_us = max(min(lo_bound, clean_lo), clean_lo - margin_f)
+            min_floor = min(lo_bound, clean_lo)
+            raw_final = max(min_floor, clean_lo - margin_f)
+            snapped = math.floor((raw_final / step_f) + 1e-9) * step_f
+            final_us = min(raw_final, max(min_floor, snapped))
             if apply:
                 if last_actual_us is None or abs(last_actual_us - final_us) > 1e-6:
                     _write_us(final_us)

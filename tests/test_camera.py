@@ -3261,9 +3261,9 @@ class TestMaxUnsaturatedIntegrationTime:
 
         assert all(isinstance(s, IntegrationProbeStep) for s in steps)
         assert all(s.n_frames == 5 for s in steps)
-        # Clean boundary is within step_us=5.0 of 137.0, minus margin_us=10.0
-        clean_lo = final_us + 10.0
-        assert 132.0 <= clean_lo <= 137.0
+        # Clean boundary is within step_us=5.0 of 137.0 (134.375), minus margin_us=10.0
+        # (124.375), rounded down to a multiple of step_us=5.0 -> 120.0.
+        assert final_us == pytest.approx(120.0)
         assert state["us"] == pytest.approx(final_us)
         # Confirm frozen dataclass contract
         with pytest.raises(AttributeError):
@@ -3633,3 +3633,38 @@ class TestMaxUnsaturatedIntegrationTime:
                 settle_s=0.0,
             )
         assert state["us"] == pytest.approx(50.0)
+
+    def test_final_time_rounds_down_to_step_grid_and_respects_floor(self):
+        # 1. Non-multiple bisection float rounds down to the step_us grid.
+        #    start_us=100, stop_us=250, boundary=194 -> bisects to clean_lo=193.75 -> 190.0.
+        def sat_above_194(us, idx):
+            f = _make_calibrated_frame(5000)
+            if us > 194.0:
+                f[2, 0] = int(SpecialPixel.SATURATED)
+            return f
+
+        cam1, state1 = self._make_probe_camera(orig_us=100.0, frame_fn=sat_above_194)
+        final1, steps1 = cam1.max_unsaturated_integration_time(
+            start_us=100.0, stop_us=250.0, step_us=5.0, n_frames=1, settle_s=0.0
+        )
+        assert any(s.integration_time_us == pytest.approx(193.75) for s in steps1)
+        assert final1 == pytest.approx(190.0)
+        assert state1["us"] == pytest.approx(190.0)
+
+        # 2. Exact multiple of step_us stays unchanged (does not drop by a full step).
+        cam2, state2 = self._make_probe_camera(orig_us=100.0)
+        final2, _ = cam2.max_unsaturated_integration_time(
+            start_us=190.0, stop_us=190.0, step_us=5.0, n_frames=1, settle_s=0.0
+        )
+        assert final2 == pytest.approx(190.0)
+        assert state2["us"] == pytest.approx(190.0)
+        assert len(state2["write_log"]) == 1
+
+        # 3. Snapping respects min_floor (never drops below lo_bound).
+        cam3, state3 = self._make_probe_camera(orig_us=100.0)
+        final3, _ = cam3.max_unsaturated_integration_time(
+            start_us=102.0, stop_us=102.0, step_us=5.0, n_frames=1, settle_s=0.0
+        )
+        assert final3 == pytest.approx(102.0)
+        assert state3["us"] == pytest.approx(102.0)
+        assert len(state3["write_log"]) == 1
