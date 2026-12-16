@@ -97,6 +97,13 @@ def cmd_live(args: argparse.Namespace) -> int:
     import threading
 
     from .camera import Camera
+    from .gui import _validate_edge_percentile, load_reference, parse_box
+
+    edge_percentile = _validate_edge_percentile(getattr(args, "edge_percentile", 90.0))
+    raw_boxes = getattr(args, "box", None) or []
+    boxes = [parse_box(spec) for spec in raw_boxes]
+    ref_arg = getattr(args, "reference", None)
+    reference = load_reference(ref_arg) if ref_arg is not None else None
 
     def _exit_on_signal(signum: int, frame: object) -> None:
         raise SystemExit(128 + signum)
@@ -110,7 +117,13 @@ def cmd_live(args: argparse.Namespace) -> int:
         previous = {n: signal.signal(n, _exit_on_signal) for n in signums}
     try:
         with Camera(ip=args.ip) as cam:
-            cam.live_view(colormap=args.colormap, scale=args.scale)
+            cam.live_view(
+                colormap=args.colormap,
+                scale=args.scale,
+                reference=reference,
+                boxes=boxes,
+                edge_percentile=edge_percentile,
+            )
     finally:
         for n, handler in previous.items():
             signal.signal(n, handler)
@@ -252,6 +265,25 @@ def main(argv: list[str] | None = None) -> int:
     p_live.add_argument("--ip", default=None)
     p_live.add_argument("--colormap", default="inferno", help="Colormap name")
     p_live.add_argument("--scale", type=int, default=2, help="Display scale factor")
+    p_live.add_argument(
+        "--reference",
+        default=None,
+        metavar="FILE",
+        help="Reference frame (.npy or .npz) to overlay as edges",
+    )
+    p_live.add_argument(
+        "--box",
+        action="append",
+        default=[],
+        metavar="R0,R1,C0,C1",
+        help="Reference ROI box as r0,r1,c0,c1 in pixels (repeatable)",
+    )
+    p_live.add_argument(
+        "--edge-percentile",
+        type=float,
+        default=90.0,
+        help="Gradient percentile threshold for reference edges (default: 90)",
+    )
 
     # setup
     sub.add_parser("setup", help="Configure OS for GigE Vision")

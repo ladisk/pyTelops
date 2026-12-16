@@ -4,6 +4,11 @@ Changelog
 Version 0.3.2
 -------------
 
+- **Added:** reference overlay in the live viewer (``pytelops live --reference
+  --box --edge-percentile``, ``cam.live_view(reference=..., boxes=...,
+  edge_percentile=...)``) to align a remounted camera to a prior frame or stack
+  with magenta reference edges, optional ROI boxes, and a ``Ref`` toggle / ``r``
+  hotkey (issue #57).
 - **Added:** ``pytelops doctor --wait [SECONDS]`` (default 60 s when the flag
   is given without a value) and ``run_doctor(..., wait=...)`` to poll discovery
   while a recently powered-on camera finishes booting, re-checking adapters if

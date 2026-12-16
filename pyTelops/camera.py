@@ -65,8 +65,9 @@ import socket
 import struct
 import time
 import warnings
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager, suppress
+from pathlib import Path
 
 import numpy as np
 import psutil
@@ -5659,7 +5660,14 @@ class Camera:
     # GUI
     # ==========================================================
 
-    def live_view(self, colormap: str = "inferno", scale: int = 2) -> None:
+    def live_view(
+        self,
+        colormap: str = "inferno",
+        scale: int = 2,
+        reference: str | Path | np.ndarray | None = None,
+        boxes: Sequence[tuple[int, int, int, int]] = (),
+        edge_percentile: float = 90.0,
+    ) -> None:
         """Open a live thermal image viewer window.
 
         Launches the :class:`pyTelops.gui.LiveView` Tk-based viewer, which
@@ -5679,6 +5687,15 @@ class Camera:
         scale : int, optional
             Integer upscale factor applied to each dimension of the displayed
             image.  ``2`` (default) doubles the width and height.
+        reference : str, pathlib.Path, or numpy.ndarray, optional
+            Reference frame or stack (``.npy``, ``.npz``, or 2-D/3-D array)
+            whose edges are overlaid in magenta for remounting alignment.
+        boxes : sequence of tuple of int, optional
+            Reference ROI rectangles ``(r0, r1, c0, c1)`` in image pixels,
+            drawn in magenta.
+        edge_percentile : float, optional
+            Gradient-magnitude percentile threshold in ``(0, 100)`` for
+            extracting reference edges. Default ``90.0``.
 
         Raises
         ------
@@ -5686,10 +5703,20 @@ class Camera:
             If the camera is not connected.
         ImportError
             If the ``gui`` extra is not installed.
+        ValueError
+            If *reference*, *boxes*, or *edge_percentile* is invalid or does
+            not match the camera resolution.
         """
         from .gui import LiveView
 
-        viewer = LiveView(self, colormap=colormap, scale=scale)
+        viewer = LiveView(
+            self,
+            colormap=colormap,
+            scale=scale,
+            reference=reference,
+            boxes=boxes,
+            edge_percentile=edge_percentile,
+        )
         viewer.run()
 
     # ==========================================================

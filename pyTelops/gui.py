@@ -25,6 +25,9 @@ Features:
   zoom loupe around the cursor. The score covers the full frame or only a
   focus box: Shift+click places the box, Shift+right-click goes back to the
   full frame.
+- Reference overlay: magenta edges from a saved reference frame or stack and
+  optional ROI boxes to remount the camera at the same framing. Toggle with
+  the Ref checkbutton or the 'r' key.
 """
 
 from __future__ import annotations
@@ -33,6 +36,9 @@ import contextlib
 import signal
 import threading
 import time
+import warnings
+from collections.abc import Sequence
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -67,6 +73,12 @@ LOUPE_SRC = 32  # side of the magnified region, image pixels
 LOUPE_SIZE = 192  # side of the loupe on screen, display pixels
 SHARPNESS_SMOOTHING = 0.15  # weight of the newest frame in the shown score
 _EDGE = 2  # pixels lost at each border by the 3x3 smoothing plus the gradient
+
+# Reference overlay
+REF_EDGE_COLOR = (255, 0, 255)
+REF_EDGE_ALPHA = 0.6
+REF_BOX_COLOR = (255, 0, 255)
+REF_EDGE_PERCENTILE = 90.0
 
 
 def _gradients(img: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -166,6 +178,178 @@ def resize_box(box, step: int, width: int, height: int):
     return focus_box((x0 + x1) // 2, (y0 + y1) // 2, width, height, side)
 
 
+def _is_real_numeric(arr: np.ndarray) -> bool:
+    """Return True if *arr* has a real floating-point or integer dtype."""
+    return bool(np.issubdtype(arr.dtype, np.floating) or np.issubdtype(arr.dtype, np.integer))
+
+
+def _validate_edge_percentile(percentile: float) -> float:
+    """Validate that *percentile* lies strictly inside ``(0, 100)``."""
+    value = float(percentile)
+    if not (0.0 < value < 100.0):
+        raise ValueError(f"edge_percentile must be strictly between 0 and 100, got {percentile!r}")
+    return value
+
+
+def _select_npz_reference(npz: np.lib.npyio.NpzFile) -> np.ndarray:
+    """Select the reference image array from an open ``.npz`` archive."""
+    if "frames" in npz.files:
+        return npz["frames"]
+    if "frame" in npz.files:
+        return npz["frame"]
+    candidates = []
+    for key in npz.files:
+        arr = npz[key]
+        if arr.ndim in (2, 3) and _is_real_numeric(arr):
+            candidates.append(arr)
+    if len(candidates) == 1:
+        return candidates[0]
+    keys = ", ".join(repr(k) for k in npz.files)
+    if not candidates:
+        raise ValueError(f"No 2-D or 3-D real numeric array found in .npz archive (keys: {keys})")
+    raise ValueError(
+        f"Ambiguous .npz archive with multiple 2-D/3-D numeric arrays (keys: {keys}); "
+        "store the reference under 'frames' or 'frame'"
+    )
+
+
+def load_reference(source: str | Path | np.ndarray) -> np.ndarray:
+    """Load a 2-D reference frame as a contiguous float32 array.
+
+    Accepts an in-memory array or a path to a ``.npy`` or ``.npz`` file.
+    A 3-D array is interpreted as a frame stack of shape ``(N, H, W)`` and
+    averaged along axis 0 (ignoring NaNs when present).
+
+    For ``.npz`` archives, ``"frames"`` is preferred if present, then
+    ``"frame"``. Otherwise, if exactly one 2-D or 3-D real numeric array is
+    present, that array is used; if none or more than one match,
+    ``ValueError`` is raised listing the available keys.
+
+    Parameters
+    ----------
+    source : str, pathlib.Path, or numpy.ndarray
+        Path to a ``.npy`` or ``.npz`` file, or a 2-D ``(H, W)`` or 3-D
+        ``(N, H, W)`` real numeric array.
+
+    Returns
+    -------
+    numpy.ndarray
+        Contiguous 2-D ``float32`` array of shape ``(H, W)``.
+
+    Raises
+    ------
+    TypeError
+        If *source* is neither a path nor a NumPy array.
+    ValueError
+        If the array has a non-real-numeric dtype, is not 2-D or 3-D, is
+        empty, or an ``.npz`` archive has no unambiguous image array.
+    """
+    if isinstance(source, np.ndarray):
+        arr = source
+    elif isinstance(source, (str, Path)):
+        loaded = np.load(source, allow_pickle=False)
+        if isinstance(loaded, np.lib.npyio.NpzFile):
+            with loaded:
+                arr = _select_npz_reference(loaded)
+        else:
+            arr = loaded
+    else:
+        raise TypeError(f"reference must be a path or numpy.ndarray, got {type(source).__name__}")
+
+    if not _is_real_numeric(arr):
+        raise ValueError(f"reference array must have a real numeric dtype, got {arr.dtype}")
+    if arr.ndim not in (2, 3):
+        raise ValueError(f"reference array must be 2-D or 3-D (N, H, W), got {arr.ndim}-D")
+    if 0 in arr.shape:
+        raise ValueError(f"reference array must not be empty, got shape {arr.shape}")
+
+    if arr.ndim == 3:
+        if np.issubdtype(arr.dtype, np.floating) and np.isnan(arr).any():
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                ref = np.nanmean(arr, axis=0, dtype=np.float32)
+        else:
+            ref = arr.mean(axis=0, dtype=np.float32)
+    else:
+        ref = arr.astype(np.float32, copy=False)
+
+    return np.ascontiguousarray(ref, dtype=np.float32)
+
+
+def parse_box(spec: str) -> tuple[int, int, int, int]:
+    """Parse a box specification ``"r0,r1,c0,c1"`` into integer coordinates.
+
+    Parameters
+    ----------
+    spec : str
+        Four comma-separated integers ``"r0,r1,c0,c1"`` giving inclusive
+        start and exclusive end row and column bounds in image pixels.
+
+    Returns
+    -------
+    tuple of int
+        ``(r0, r1, c0, c1)`` with ``0 <= r0 < r1`` and ``0 <= c0 < c1``.
+
+    Raises
+    ------
+    ValueError
+        If *spec* does not contain four valid integers or violates
+        ``0 <= r0 < r1`` or ``0 <= c0 < c1``.
+    """
+    parts = [p.strip() for p in spec.split(",")]
+    if len(parts) != 4:
+        raise ValueError(
+            f"Invalid box {spec!r}: expected four comma-separated integers 'r0,r1,c0,c1'"
+        )
+    try:
+        r0, r1, c0, c1 = (int(p) for p in parts)
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid box {spec!r}: expected four comma-separated integers 'r0,r1,c0,c1'"
+        ) from exc
+    if r0 < 0 or c0 < 0 or r0 >= r1 or c0 >= c1:
+        raise ValueError(f"Invalid box {spec!r}: require 0 <= r0 < r1 and 0 <= c0 < c1")
+    return (r0, r1, c0, c1)
+
+
+def reference_edge_mask(
+    reference: np.ndarray, percentile: float = REF_EDGE_PERCENTILE
+) -> np.ndarray:
+    """Compute a boolean edge mask from a 2-D reference frame.
+
+    Non-finite pixels (NaN or inf) are replaced by the median of finite
+    pixels (or ``0.0`` if all pixels are non-finite) before edge extraction
+    with :func:`peaking_mask`.
+
+    Parameters
+    ----------
+    reference : numpy.ndarray
+        2-D reference image.
+    percentile : float, optional
+        Gradient-magnitude percentile threshold in ``(0, 100)``. Higher
+        values retain fewer, stronger edges. Default ``90.0``.
+
+    Returns
+    -------
+    numpy.ndarray
+        Boolean edge mask with the same shape as *reference*.
+
+    Raises
+    ------
+    ValueError
+        If *reference* is not 2-D or *percentile* is outside ``(0, 100)``.
+    """
+    pct = _validate_edge_percentile(percentile)
+    ref = np.asarray(reference, dtype=np.float32)
+    if ref.ndim != 2:
+        raise ValueError(f"reference must be 2-D, got {ref.ndim}-D")
+    finite = np.isfinite(ref)
+    if not finite.all():
+        fill = float(np.median(ref[finite])) if finite.any() else 0.0
+        ref = np.where(finite, ref, fill).astype(np.float32)
+    return peaking_mask(ref, top=1.0 - pct / 100.0)
+
+
 def _check_gui_deps() -> None:
     """Raise ImportError if optional GUI dependencies (tkinter, matplotlib, Pillow) are absent."""
     if not HAS_GUI_DEPS:
@@ -182,13 +366,34 @@ def build_lut(cmap_name: str) -> np.ndarray:
 class LiveView:
     """Tkinter-based live thermal image viewer.
 
-    Args:
-        camera: Connected Camera instance.
-        colormap: Initial matplotlib colormap name.
-        scale: Display upscale factor.
+    Parameters
+    ----------
+    camera : Camera
+        Connected camera instance.
+    colormap : str, optional
+        Initial matplotlib colormap name. Default ``"inferno"``.
+    scale : int, optional
+        Display upscale factor. Default ``2``.
+    reference : str, pathlib.Path, or numpy.ndarray, optional
+        Reference frame or stack (``.npy``, ``.npz``, or 2-D/3-D array)
+        whose edges are overlaid in magenta for remounting alignment.
+    boxes : sequence of tuple of int, optional
+        Reference ROI rectangles ``(r0, r1, c0, c1)`` in image pixels,
+        drawn in magenta.
+    edge_percentile : float, optional
+        Gradient percentile threshold in ``(0, 100)`` for the reference
+        edge mask. Default ``90.0``.
     """
 
-    def __init__(self, camera: Camera, colormap: str = "inferno", scale: int = 2):
+    def __init__(
+        self,
+        camera: Camera,
+        colormap: str = "inferno",
+        scale: int = 2,
+        reference: str | Path | np.ndarray | None = None,
+        boxes: Sequence[tuple[int, int, int, int]] = (),
+        edge_percentile: float = REF_EDGE_PERCENTILE,
+    ):
         _check_gui_deps()
 
         self.cam = camera
@@ -196,6 +401,33 @@ class LiveView:
         self.width = w
         self.height = h
         self.img_height = h  # resolution already returns usable pixels
+
+        # Validate reference overlay arguments before opening Tk or starting acquisition.
+        _validate_edge_percentile(edge_percentile)
+        self._ref_mask: np.ndarray | None = None
+        if reference is not None:
+            ref = load_reference(reference)
+            if ref.shape != (self.height, self.width):
+                raise ValueError(
+                    f"Reference shape {ref.shape} does not match camera resolution "
+                    f"({self.height}, {self.width})"
+                )
+            self._ref_mask = reference_edge_mask(ref, percentile=edge_percentile)
+
+        validated_boxes: list[tuple[int, int, int, int]] = []
+        for box in boxes:
+            if len(box) != 4:
+                raise ValueError(f"Box {box!r} must have 4 elements (r0, r1, c0, c1)")
+            r0, r1, c0, c1 = (int(v) for v in box)
+            if not (0 <= r0 < r1 <= self.height and 0 <= c0 < c1 <= self.width):
+                raise ValueError(
+                    f"Box {(r0, r1, c0, c1)} out of bounds for frame shape "
+                    f"({self.height}, {self.width})"
+                )
+            validated_boxes.append((r0, r1, c0, c1))
+        self._ref_boxes: tuple[tuple[int, int, int, int], ...] = tuple(validated_boxes)
+        self._has_ref_overlay = self._ref_mask is not None or bool(self._ref_boxes)
+        self.ref_on: Any = None
 
         self.cmap_name = colormap
         self.lut = build_lut(self.cmap_name)
@@ -278,6 +510,11 @@ class LiveView:
         tk.Checkbutton(focus, text="Sharpness", variable=self.sharp_on).pack(side="left")
         tk.Checkbutton(focus, text="Peaking", variable=self.peaking_on).pack(side="left")
         tk.Checkbutton(focus, text="Loupe", variable=self.loupe_on).pack(side="left")
+        if self._has_ref_overlay:
+            self.ref_on = tk.BooleanVar(value=True)
+            tk.Checkbutton(focus, text="Ref", variable=self.ref_on).pack(side="left")
+            self.root.bind("<Key-r>", self._on_toggle_ref)
+            self.root.bind("<Key-R>", self._on_toggle_ref)
         tk.Label(focus, text="Area:").pack(side="left", padx=(5, 0))
         self.area_var = tk.StringVar(value="frame")
         area_menu = ttk.Combobox(
@@ -329,6 +566,11 @@ class LiveView:
         """Rebuild the LUT when the user selects a different colormap."""
         self.cmap_name = self.cmap_var.get()
         self.lut = build_lut(self.cmap_name)
+
+    def _on_toggle_ref(self, event: object = None) -> None:
+        """Toggle the reference overlay visibility."""
+        if self._has_ref_overlay and self.ref_on is not None:
+            self.ref_on.set(not self.ref_on.get())
 
     def _on_mouse_move(self, event):
         """Track mouse position for cursor readout."""
@@ -512,6 +754,21 @@ class LiveView:
                 colored[m] = (
                     (1 - a) * colored[m] + a * np.array(PEAKING_COLOR, dtype=np.float32)
                 ).astype(np.uint8)
+
+            # Reference edge overlay (before resize so the zoom loupe shows it too)
+            ref_active = (
+                getattr(self, "_has_ref_overlay", False)
+                and getattr(self, "ref_on", None) is not None
+                and bool(self.ref_on.get())
+            )
+            if ref_active and self._ref_mask is not None:
+                colored = colored.copy()
+                rm = self._ref_mask
+                ra = REF_EDGE_ALPHA
+                colored[rm] = (
+                    (1 - ra) * colored[rm] + ra * np.array(REF_EDGE_COLOR, dtype=np.float32)
+                ).astype(np.uint8)
+
             if self.sharp_on.get():
                 self._update_sharpness(img)
             elif self.sharp_var.get():
@@ -520,6 +777,16 @@ class LiveView:
 
             pil_img = Image.fromarray(colored)
             pil_img = pil_img.resize((self.disp_w, self.disp_h), Image.NEAREST)
+
+            if ref_active and self._ref_boxes:
+                draw = ImageDraw.Draw(pil_img)
+                s = self.scale
+                for r0, r1, c0, c1 in self._ref_boxes:
+                    draw.rectangle(
+                        [c0 * s, r0 * s, c1 * s - 1, r1 * s - 1],
+                        outline=REF_BOX_COLOR,
+                        width=2,
+                    )
 
             # Draw markers on the image
             if self._markers:
