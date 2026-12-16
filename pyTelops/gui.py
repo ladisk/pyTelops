@@ -92,6 +92,19 @@ REF_EDGE_ALPHA = 0.6
 REF_BOX_COLOR = (255, 0, 255)
 REF_EDGE_PERCENTILE = 90.0
 
+# Non-finite (saturated / special) pixels rendered in distinct cyan-teal
+NAN_PIXEL_COLOR = (0, 220, 220)
+
+
+def _sanitize_non_finite(img: np.ndarray, *, dtype: Any = np.float32) -> np.ndarray:
+    """Return *img* as *dtype* with non-finite pixels replaced by the finite median (or 0.0)."""
+    arr = np.asarray(img, dtype=dtype)
+    finite = np.isfinite(arr)
+    if not finite.all():
+        fill = float(np.median(arr[finite])) if finite.any() else 0.0
+        arr = np.where(finite, arr, fill).astype(dtype, copy=False)
+    return arr
+
 
 def _gradients(img: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """``(gx, gy)`` central-difference gradients of the 3x3-smoothed image.
@@ -134,10 +147,11 @@ def sharpness(img: np.ndarray, box: tuple[int, int, int, int] | None = None) -> 
         img = img[y0:y1, x0:x1]
     if img.shape[0] < 2 * _EDGE + 1 or img.shape[1] < 2 * _EDGE + 1:
         return 0.0
-    var = float(np.var(np.asarray(img, dtype=np.float64)))
+    clean = _sanitize_non_finite(img, dtype=np.float64)
+    var = float(np.var(clean))
     if var <= 0:
         return 0.0
-    return float(_gradient_sq(img).mean()) / var
+    return float(_gradient_sq(clean).mean()) / var
 
 
 def peaking_mask(img: np.ndarray, top: float = PEAKING_TOP) -> np.ndarray:
@@ -146,12 +160,19 @@ def peaking_mask(img: np.ndarray, top: float = PEAKING_TOP) -> np.ndarray:
     Marks the *top* fraction of pixels by gradient magnitude. Pixels below four
     times the median gradient are never marked, so a flat or noisy scene shows
     no false edges. Only the ridge of each edge is kept (pixels that are a local
-    maximum across the edge), so edges show as thin lines.
+    maximum across the edge), so edges show as thin lines. Non-finite pixels
+    (NaN or inf) are replaced by the finite median (or ``0.0`` if all pixels
+    are non-finite) before computing gradients and are never marked in the
+    returned mask.
     """
-    mask = np.zeros(img.shape, dtype=bool)
-    if img.shape[0] < 2 * _EDGE + 1 or img.shape[1] < 2 * _EDGE + 1:
+    arr = np.asarray(img, dtype=np.float32)
+    mask = np.zeros(arr.shape, dtype=bool)
+    if arr.shape[0] < 2 * _EDGE + 1 or arr.shape[1] < 2 * _EDGE + 1:
         return mask
-    gx, gy = _gradients(img)
+    finite = np.isfinite(arr)
+    all_finite = bool(finite.all())
+    clean = arr if all_finite else _sanitize_non_finite(arr, dtype=np.float32)
+    gx, gy = _gradients(clean)
     g = gx * gx + gy * gy
     threshold = max(float(np.quantile(g, 1.0 - top)), 16.0 * float(np.median(g)))
     strong = (g >= threshold) & (g > 0)
@@ -162,6 +183,8 @@ def peaking_mask(img: np.ndarray, top: float = PEAKING_TOP) -> np.ndarray:
     ridge_y = (g >= pad[:-2, 1:-1]) & (g >= pad[2:, 1:-1])
     ridge = np.where(np.abs(gx) >= np.abs(gy), ridge_x, ridge_y)
     mask[_EDGE:-_EDGE, _EDGE:-_EDGE] = strong & ridge
+    if not all_finite:
+        mask &= finite
     return mask
 
 
@@ -355,10 +378,7 @@ def reference_edge_mask(
     ref = np.asarray(reference, dtype=np.float32)
     if ref.ndim != 2:
         raise ValueError(f"reference must be 2-D, got {ref.ndim}-D")
-    finite = np.isfinite(ref)
-    if not finite.all():
-        fill = float(np.median(ref[finite])) if finite.any() else 0.0
-        ref = np.where(finite, ref, fill).astype(np.float32)
+    ref = _sanitize_non_finite(ref, dtype=np.float32)
     return peaking_mask(ref, top=1.0 - pct / 100.0)
 
 
@@ -903,20 +923,37 @@ class LiveView:
                 # NUC/RAW: no calibration applied, strip headers manually
                 img = frame[self.cam.HEADER_ROWS :, :].astype(np.float32)
 
-            # Percentile normalization
-            vmin = float(np.percentile(img, 1))
-            vmax = float(np.percentile(img, 99))
+            # Percentile normalization (ignoring non-finite special-pixel values)
+            finite = np.isfinite(img)
+            all_finite = bool(finite.all())
+            if img.size > 0 and all_finite:
+                p1, p99 = np.percentile(img, [1, 99])
+                vmin, vmax = float(p1), float(p99)
+                mean_val = float(img.mean())
+            elif finite.any():
+                finite_vals = img[finite]
+                p1, p99 = np.percentile(finite_vals, [1, 99])
+                vmin, vmax = float(p1), float(p99)
+                mean_val = float(finite_vals.mean())
+            else:
+                vmin = vmax = 0.0
+                mean_val = float("nan")
             self._vmin = vmin
             self._vmax = vmax
 
             if vmax > vmin:
                 flt = (img - vmin) / (vmax - vmin)
+                if not all_finite:
+                    flt = np.where(finite, flt, np.float32(0.0))
                 np.clip(flt, 0, 1, out=flt)
                 img16 = (flt * 65535).astype(np.uint16)
             else:
                 img16 = np.zeros((self.img_height, self.width), dtype=np.uint16)
 
             colored = self.lut[img16.ravel()].reshape(self.img_height, self.width, 3)
+            if not all_finite:
+                colored = colored.copy()
+                colored[~finite] = NAN_PIXEL_COLOR
 
             # Focus assist
             if self.peaking_on.get():
@@ -969,7 +1006,7 @@ class LiveView:
                     draw.ellipse([dx - r, dy - r, dx + r, dy + r], outline="white", width=2)
                     temp = self._get_temp_at(mx, my)
                     if temp is not None:
-                        label = f"{temp:.1f}"
+                        label = f"{temp:.1f}" if np.isfinite(temp) else "NaN"
                         draw.text((dx + r + 2, dy - 8), label, fill="white")
 
             if self.sharp_on.get() and self.area_var.get() == "box":
@@ -999,12 +1036,12 @@ class LiveView:
                 self.fps_time = now
 
             # Stats
-            mean_val = float(img.mean())
             u = self._unit
+            mean_str = f"{mean_val:.1f}" if np.isfinite(mean_val) else "NaN"
             base_status = (
                 f"{self.width}x{self.img_height}  |  "
                 f"{self.fps:.1f} fps  |  "
-                f"min={vmin:.1f}  max={vmax:.1f}  mean={mean_val:.1f} {u}"
+                f"min={vmin:.1f}  max={vmax:.1f}  mean={mean_str} {u}"
             )
             self._last_status_base = base_status
             dropped = getattr(self, "_incomplete_dropped", 0)
@@ -1016,9 +1053,12 @@ class LiveView:
             # Cursor readout
             temp = self._get_temp_at(self._mouse_img_x, self._mouse_img_y)
             if temp is not None:
-                self.cursor_var.set(
-                    f"({self._mouse_img_x},{self._mouse_img_y}) {temp:.2f} {self._unit}"
-                )
+                if np.isfinite(temp):
+                    self.cursor_var.set(
+                        f"({self._mouse_img_x},{self._mouse_img_y}) {temp:.2f} {self._unit}"
+                    )
+                else:
+                    self.cursor_var.set(f"({self._mouse_img_x},{self._mouse_img_y}) NaN")
             else:
                 self.cursor_var.set("")
 

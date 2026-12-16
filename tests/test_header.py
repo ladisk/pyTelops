@@ -12,6 +12,7 @@ from datetime import timezone
 import numpy as np
 import pytest
 
+import pyTelops
 from pyTelops.header import (
     HDR_BUFFERING_FLAG,
     HDR_CAL_MODE,
@@ -30,11 +31,14 @@ from pyTelops.header import (
     HDR_XML_MINOR,
     HEADER_BYTES,
     SIGNATURE,
+    SPECIAL_PIXEL_MIN,
     BufferingFlag,
+    SpecialPixel,
     header_frame_ids,
     header_timestamps,
     parse_header,
     parse_headers,
+    special_pixel_counts,
 )
 
 WIDTH = 64
@@ -350,3 +354,76 @@ def test_bytes_input_is_accepted():
 
     assert parse_header(raw).frame_id == 321
     assert parse_header(np.frombuffer(raw, dtype=np.uint8)).frame_id == 321
+
+
+def test_special_pixel_exports_and_values():
+    """SpecialPixel tags and SPECIAL_PIXEL_MIN match MAN-00052 rev15."""
+    assert SPECIAL_PIXEL_MIN == 65521
+    assert pyTelops.SPECIAL_PIXEL_MIN == 65521
+    assert pyTelops.SpecialPixel is SpecialPixel
+    assert pyTelops.special_pixel_counts is special_pixel_counts
+    assert SpecialPixel.DIGITAL_SAT_LOW == 0xFFF1
+    assert SpecialPixel.DIGITAL_SAT_HIGH == 0xFFF2
+    assert SpecialPixel.BLANK_IMAGE_TRANSLATION == 0xFFFA
+    assert SpecialPixel.BAD_EMISSIVITY == 0xFFFB
+    assert SpecialPixel.UNDER_CAL_RANGE == 0xFFFC
+    assert SpecialPixel.OVER_CAL_RANGE == 0xFFFD
+    assert SpecialPixel.BAD_PIXEL == 0xFFFE
+    assert SpecialPixel.SATURATED == 0xFFFF
+
+
+def test_special_pixel_counts_clean_fast_path():
+    """Clean 2-D and 3-D uint16 frames (values <= 65520) return an empty dict."""
+    frame_2d = np.full((8, 16), 65520, dtype=np.uint16)
+    assert special_pixel_counts(frame_2d) == {}
+    frame_3d = np.full((3, 8, 16), 12000, dtype=np.uint16)
+    assert special_pixel_counts(frame_3d) == {}
+
+
+def test_special_pixel_counts_all_tags_2d_and_3d():
+    """All eight SpecialPixel tags are counted in 2-D and 3-D uint16 arrays."""
+    frame = np.full((4, 16), 1000, dtype=np.uint16)
+    expected = {}
+    flat = frame.ravel()
+    pos = 0
+    for idx, tag in enumerate(SpecialPixel):
+        count = idx + 1
+        flat[pos : pos + count] = int(tag)
+        expected[tag] = count
+        pos += count
+    # Unassigned value in [65521, 65535] is ignored
+    flat[pos] = 65525
+
+    assert special_pixel_counts(frame) == expected
+
+    stack = np.stack([frame, frame, np.full_like(frame, 500)])
+    assert special_pixel_counts(stack) == {tag: c * 2 for tag, c in expected.items()}
+
+
+def test_special_pixel_counts_with_and_without_header():
+    """has_header=True skips header rows so 0xFFFF in headers is ignored."""
+    frame = np.full((6, 16), 5000, dtype=np.uint16)
+    frame[:2, :] = int(SpecialPixel.SATURATED)
+    frame[2, 0] = int(SpecialPixel.OVER_CAL_RANGE)
+
+    assert special_pixel_counts(frame, has_header=True) == {SpecialPixel.OVER_CAL_RANGE: 1}
+    assert special_pixel_counts(frame, has_header=False) == {
+        SpecialPixel.OVER_CAL_RANGE: 1,
+        SpecialPixel.SATURATED: 32,
+    }
+
+    stack = np.stack([frame, frame])
+    assert special_pixel_counts(stack, has_header=True) == {SpecialPixel.OVER_CAL_RANGE: 2}
+
+
+def test_special_pixel_counts_edge_cases():
+    """Non-uint16 arrays, header-only heights, and empty stacks return {}."""
+    assert special_pixel_counts(np.full((4, 4), 65535.0, dtype=np.float32)) == {}
+    assert special_pixel_counts(np.full((4, 4), -1, dtype=np.int16)) == {}
+    assert special_pixel_counts(np.full((4, 4), 255, dtype=np.uint8)) == {}
+    assert special_pixel_counts(np.full((2, 16), 65535, dtype=np.uint16), has_header=True) == {}
+    assert special_pixel_counts(np.full((1, 16), 65535, dtype=np.uint16), has_header=True) == {}
+    assert special_pixel_counts(np.zeros((0, 6, 16), dtype=np.uint16), has_header=True) == {}
+
+    with pytest.raises(ValueError, match="2-D or 3-D"):
+        special_pixel_counts(np.array([65535], dtype=np.uint16))

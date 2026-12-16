@@ -48,6 +48,14 @@ Frame headers
 
 .. autofunction:: header_frame_ids
 
+.. autodata:: SPECIAL_PIXEL_MIN
+
+.. autoclass:: SpecialPixel
+   :members:
+   :undoc-members:
+
+.. autofunction:: special_pixel_counts
+
 Enumerations
 ------------
 

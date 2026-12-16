@@ -348,6 +348,86 @@ class TestCalibrationParsing:
         # Check temp range was parsed from data rows
         assert cam._calibration_lens_info[key]["temp_min"] == 0.0
         assert cam._calibration_lens_info[key]["temp_max"] == 175.0
+        # Check exposure_curve was parsed and attached to the tsco entry
+        tsco = cam._calibration_file_info[1625592710]
+        assert "exposure_curve" in tsco
+        curve = tsco["exposure_curve"]
+        np.testing.assert_array_equal(curve["temp_c"], [0.0, 175.0])
+        np.testing.assert_array_equal(curve["t10_us"], [22.7, 3.5])
+        np.testing.assert_array_equal(curve["t50_us"], [180.4, 27.6])
+        np.testing.assert_array_equal(curve["t90_us"], [370.3, 56.7])
+        assert tsco["exposure_range_us"] == (3.5, 370.3)
+
+    def test_parse_latin1_4col_sorted_exposure_curve(self, tmp_path):
+        """Latin-1 0xb5 micro signs and unsorted rows parse into float64 sorted curves."""
+        (tmp_path / "TEL08050_1625659350_EL08886_MF08574_FW0_IM0_SWD0.tsco").touch()
+        et_dir = tmp_path / "estimated_ExposureTimes"
+        et_dir.mkdir()
+        raw_bytes = (
+            b'% Camera model TEL-8050 - lens "MW 25mm" model TEL-8886 - filter wheel position #1\n'
+            b"% column #1: radiometric temperature [oC]\n"
+            b"% column #2: estimated exposure time to achieve 10-% well filling [\xb5s]\n"
+            b"% column #3: estimated exposure time to achieve 50-% well filling [\xb5s]\n"
+            b"% column #4: estimated exposure time to achieve 90-% well filling [\xb5s]\n"
+            b"20.0;41.1;205.6;370.1\n"
+            b"0.0;63.4;316.9;570.4\n"
+            b"184.0;1.5;7.4;13.4\n"
+        )
+        (et_dir / "estimated_ExposureTime_ELSN08886_MF08574_FW1_IM0.txt").write_bytes(raw_bytes)
+
+        cam = Camera()
+        cam.load_calibration_info(str(tmp_path))
+        tsco = cam._calibration_file_info[1625659350]
+        assert tsco["lens"] == "MW 25mm"
+        assert tsco["temp_range"] == (0.0, 184.0)
+        assert tsco["exposure_range_us"] == (1.5, 570.4)
+        curve = tsco["exposure_curve"]
+        assert curve["temp_c"].dtype == np.float64
+        np.testing.assert_array_equal(curve["temp_c"], [0.0, 20.0, 184.0])
+        np.testing.assert_array_equal(curve["t50_us"], [316.9, 205.6, 7.4])
+
+    def test_el_mf_fw_disambiguation_and_fallback(self, tmp_path):
+        """(EL, MF, FW) matches beat same-(EL, FW) variants; missing MF falls back to (EL, FW)."""
+        (tmp_path / "TEL08050_EL07938_MF08575_FW0_IM0_SWD0_1741261960.tsco").touch()
+        (tmp_path / "TEL08050_EL07938_MF09999_FW0_IM0_SWD0_1741261961.tsco").touch()
+        et_dir = tmp_path / "estimated_ExposureTimes"
+        et_dir.mkdir()
+        (et_dir / "estimated_ExposureTime_ELSN07938_MF08574_FW1_IM0.txt").write_text(
+            '% lens "Microscope MF8574" - filter wheel position #1\n'
+            "0.0;10.0;50.0;90.0\n"
+            "100.0;2.0;10.0;18.0\n"
+        )
+        (et_dir / "estimated_ExposureTime_ELSN07938_MF08575_FW1_IM0.txt").write_text(
+            '% lens "Microscope MF8575" - filter wheel position #1\n'
+            "0.0;18.0;142.8;293.3\n"
+            "204.0;1.0;4.1;8.5\n"
+        )
+
+        cam = Camera()
+        cam.load_calibration_info(str(tmp_path))
+        exact = cam._calibration_file_info[1741261960]
+        assert exact["lens"] == "Microscope MF8575"
+        assert exact["exposure_range_us"] == (1.0, 293.3)
+
+        fallback = cam._calibration_file_info[1741261961]
+        assert fallback["lens"] in {"Microscope MF8574", "Microscope MF8575"}
+        assert "exposure_curve" in fallback
+
+    def test_two_column_mock_keeps_temp_range_without_exposure_curve(self, tmp_path):
+        """Backwards compatibility: 2-column files set temp_range and omit exposure_curve."""
+        (tmp_path / "TEL08050_1625592710_EL08887_MF08573_FW0_IM0_SWD0.tsco").touch()
+        et_dir = tmp_path / "estimated_ExposureTimes"
+        et_dir.mkdir()
+        (et_dir / "estimated_ExposureTime_ELSN08887_MF08573_FW1_IM0.txt").write_text(
+            '% lens "MW 50mm" - filter wheel position #1\n0.0;200.0\n175.0;10.0\n'
+        )
+        cam = Camera()
+        cam.load_calibration_info(str(tmp_path))
+        tsco = cam._calibration_file_info[1625592710]
+        assert tsco["lens"] == "MW 50mm"
+        assert tsco["temp_range"] == (0.0, 175.0)
+        assert "exposure_curve" not in tsco
+        assert "exposure_range_us" not in tsco
 
     def test_nonexistent_path_raises(self):
         cam = Camera()

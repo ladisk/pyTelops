@@ -4,6 +4,22 @@ Changelog
 Version 0.3.2
 -------------
 
+- **Added:** Telops special-pixel detection (``SpecialPixel``,
+  ``SPECIAL_PIXEL_MIN``, ``special_pixel_counts()``) and one-per-call
+  ``UserWarning`` / log warnings in ``grab()``, ``acquire()``, and
+  ``buffer_download()`` when calibrated frames contain saturation or
+  out-of-range tags (such as ``SATURATED=65535``, ``OVER_CAL_RANGE=65533``,
+  ``UNDER_CAL_RANGE=65532``), including with ``convert=False``; converted
+  float32 frames now map special pixels (``>= 65521``) to ``NaN`` instead of
+  bogus scaled temperatures, with NaN-safe live view rendering and focus
+  helpers (issues #47, #65).
+- **Added:** USB exposure-curve parsing in ``load_calibration_info()`` (with
+  ``(EL, MF, FW)`` matching and pre-connect resolution in ``connect()``),
+  ``exposure_range_us`` metadata on ``calibration_collections()`` and
+  ``calibration_active()``, ``Camera.integration_time_range()``,
+  ``Camera.recommended_integration_time()``, and a ``UserWarning`` when
+  setting ``cam.integration_time`` outside the active calibration's estimated
+  10% to 90% well-fill range (issue #47).
 - **Added:** reference overlay in the live viewer (``pytelops live --reference
   --box --edge-percentile``, ``cam.live_view(reference=..., boxes=...,
   edge_percentile=...)``) to align a remounted camera to a prior frame or stack

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import signal
 import threading
+import warnings
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -790,6 +791,7 @@ def _install_fake_gui(monkeypatch):
 
     captured_arrays: list[np.ndarray] = []
     drawn_rects: list[tuple[list[int], dict]] = []
+    drawn_texts: list[tuple[tuple, str]] = []
 
     class _FakeDraw:
         def rectangle(self, coords, **kwargs):
@@ -799,7 +801,7 @@ def _install_fake_gui(monkeypatch):
             pass
 
         def text(self, pos, label, **kwargs):
-            pass
+            drawn_texts.append((tuple(pos), label))
 
     class _FakePILImage:
         def __init__(self, arr=None):
@@ -846,6 +848,7 @@ def _install_fake_gui(monkeypatch):
         "checkbuttons": checkbuttons,
         "captured_arrays": captured_arrays,
         "drawn_rects": drawn_rects,
+        "drawn_texts": drawn_texts,
     }
 
 
@@ -1202,3 +1205,101 @@ class TestLiveViewReferenceOverlay:
             packet_delay=None,
         )
         mock_lv.return_value.run.assert_called_once()
+
+
+class TestLiveViewNaNHandling:
+    """Headless LiveView.update() tests for frames containing NaN special pixels."""
+
+    def test_partial_nan_frame_renders_cyan_with_finite_stats_and_no_warnings(self, monkeypatch):
+        env = _install_fake_gui(monkeypatch)
+        cam = MagicMock()
+        cam.resolution = (32, 16)
+        cam.HEADER_ROWS = 2
+        cam._HDR_CAL_MODE = 4
+
+        raw = np.zeros((18, 32), dtype=np.uint16)
+        raw[0, 2] = 2  # RT mode (°C)
+        cam.read_frame_with_info.side_effect = [
+            (raw, {"complete": True}),
+            None,
+            (raw, {"complete": True}),
+            None,
+        ]
+
+        temp = np.linspace(20.0, 40.0, 16 * 32, dtype=np.float32).reshape(16, 32)
+        temp[:, 16:] += 5.0  # step edge for peaking/sharpness
+        nan_mask = np.zeros((16, 32), dtype=bool)
+        nan_mask[0, 0] = True
+        nan_mask[4, 15] = True
+        nan_mask[8, 16] = True
+        temp[nan_mask] = np.nan
+        cam._apply_calibration.return_value = temp
+
+        viewer = LiveView(cam, scale=2)
+        viewer.peaking_on.set(True)
+        viewer.sharp_on.set(True)
+        viewer._markers = [(0, 0), (1, 0)]  # one NaN pixel, one finite pixel
+        viewer._mouse_img_x, viewer._mouse_img_y = 0, 0
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            viewer.update()
+
+        frame_rgb = env["captured_arrays"][0]
+        assert frame_rgb.shape == (16, 32, 3)
+        # NaN pixels are rendered with NAN_PIXEL_COLOR, not LUT color (100, 100, 100)
+        assert np.all(frame_rgb[nan_mask] == gui.NAN_PIXEL_COLOR)
+        # Finite non-peaking pixels keep LUT color (100, 100, 100)
+        assert tuple(frame_rgb[0, 1]) == (100, 100, 100)
+
+        assert np.isfinite(viewer._vmin) and np.isfinite(viewer._vmax)
+        assert 20.0 <= viewer._vmin < viewer._vmax <= 45.0
+        assert "mean=" in viewer.status_var.get()
+        assert "NaN" not in viewer.status_var.get()
+        assert "nan" not in viewer.status_var.get().lower()
+        assert viewer.cursor_var.get() == "(0,0) NaN"
+        assert viewer._sharp is not None and np.isfinite(viewer._sharp)
+
+        labels = [text for _, text in env["drawn_texts"]]
+        assert "NaN" in labels
+        assert f"{temp[0, 1]:.1f}" in labels
+
+        # Moving cursor to a finite pixel restores numeric readout
+        viewer._mouse_img_x, viewer._mouse_img_y = 1, 0
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            viewer.update()
+        assert viewer.cursor_var.get() == f"(1,0) {temp[0, 1]:.2f} °C"
+
+    def test_all_nan_frame_renders_cyan_gracefully_without_warnings(self, monkeypatch):
+        env = _install_fake_gui(monkeypatch)
+        cam = MagicMock()
+        cam.resolution = (32, 16)
+        cam.HEADER_ROWS = 2
+        cam._HDR_CAL_MODE = 4
+
+        raw = np.zeros((18, 32), dtype=np.uint16)
+        raw[0, 2] = 2  # RT mode (°C)
+        cam.read_frame_with_info.side_effect = [(raw, {"complete": True}), None]
+        cam._apply_calibration.return_value = np.full((16, 32), np.nan, dtype=np.float32)
+
+        viewer = LiveView(cam, scale=2)
+        viewer.peaking_on.set(True)
+        viewer.sharp_on.set(True)
+        viewer._markers = [(2, 3)]
+        viewer._mouse_img_x, viewer._mouse_img_y = 2, 3
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", RuntimeWarning)
+            viewer.update()
+
+        frame_rgb = env["captured_arrays"][0]
+        assert frame_rgb.shape == (16, 32, 3)
+        assert np.all(frame_rgb == gui.NAN_PIXEL_COLOR)
+        assert viewer._vmin == 0.0
+        assert viewer._vmax == 0.0
+        assert "mean=NaN" in viewer.status_var.get()
+        assert viewer.cursor_var.get() == "(2,3) NaN"
+        assert viewer._sharp == 0.0
+        labels = [text for _, text in env["drawn_texts"]]
+        assert "NaN" in labels

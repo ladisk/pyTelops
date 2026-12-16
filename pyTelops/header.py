@@ -56,11 +56,14 @@ __all__ = [
     "HDR_POSIX_TIME",
     "HDR_SUBSECOND",
     "BufferingFlag",
+    "SPECIAL_PIXEL_MIN",
+    "SpecialPixel",
     "FrameHeader",
     "parse_header",
     "parse_headers",
     "header_timestamps",
     "header_frame_ids",
+    "special_pixel_counts",
 ]
 
 #: Size of the image header in bytes.
@@ -89,7 +92,29 @@ HDR_SUBSECOND = 104  # uint32: 100 ns ticks, /10 -> us
 #: First header version that defines the buffering flag at byte 74.
 _BUFFERING_FLAG_SINCE = (12, 9)
 
+#: Lowest uint16 pixel value reserved for Telops special pixel tags in
+#: calibrated modes (values > 65520 / 0xFFF0 per MAN-00052 rev15 section 9.2).
+SPECIAL_PIXEL_MIN = 65521
+
 _NATIVE_LITTLE = sys.byteorder == "little"
+
+
+class SpecialPixel(IntEnum):
+    """Telops special pixel tag values in calibrated uint16 frames.
+
+    In calibrated modes (NUC, RT, IBR, IBI), pixel values above 65520
+    (``0xFFF0``) are reserved status tags rather than valid radiometric
+    counts (Telops MAN-00052 rev15, section 9.2).
+    """
+
+    DIGITAL_SAT_LOW = 65521
+    DIGITAL_SAT_HIGH = 65522
+    BLANK_IMAGE_TRANSLATION = 65530
+    BAD_EMISSIVITY = 65531
+    UNDER_CAL_RANGE = 65532
+    OVER_CAL_RANGE = 65533
+    BAD_PIXEL = 65534
+    SATURATED = 65535
 
 
 class BufferingFlag(IntEnum):
@@ -481,3 +506,61 @@ def header_frame_ids(frames: np.ndarray) -> np.ndarray:
     """
     raw = _header_row_bytes(frames)
     return raw[:, HDR_FRAME_ID : HDR_FRAME_ID + 4].copy().view("<u4").ravel()
+
+
+def special_pixel_counts(
+    frame: np.ndarray, *, has_header: bool = False, header_rows: int = 2
+) -> dict[SpecialPixel, int]:
+    """Count Telops special pixel tags in a uint16 frame or frame stack.
+
+    In calibrated modes (NUC, RT, IBR, IBI), raw uint16 pixel values at or
+    above :data:`SPECIAL_PIXEL_MIN` (65521) represent saturation, out-of-range
+    calibration, or bad-pixel status tags. Clean frames exit after a single
+    vectorised check without allocating intermediate arrays.
+
+    Parameters
+    ----------
+    frame : numpy.ndarray
+        2-D ``(H, W)`` or 3-D ``(N, H, W)`` array. Non-``uint16`` arrays
+        (such as converted float32 Celsius frames) return an empty dict.
+    has_header : bool, optional
+        If True, exclude the leading *header_rows* metadata rows along axis
+        ``-2`` before scanning. Default is False.
+    header_rows : int, optional
+        Number of header rows to skip when ``has_header=True``. Default is 2.
+
+    Returns
+    -------
+    dict of SpecialPixel to int
+        Counts for each :class:`SpecialPixel` tag present in the image pixels.
+        Only tags with a non-zero count are included.
+
+    Raises
+    ------
+    ValueError
+        If a ``uint16`` input is not 2-D or 3-D.
+    """
+    arr = np.asarray(frame)
+    if arr.dtype != np.uint16:
+        return {}
+    if arr.ndim == 2:
+        px = arr[header_rows:, :] if has_header and header_rows > 0 else arr
+    elif arr.ndim == 3:
+        px = arr[:, header_rows:, :] if has_header and header_rows > 0 else arr
+    else:
+        raise ValueError(f"expected a 2-D or 3-D array, got {arr.ndim}-D")
+    if px.size == 0 or px.shape[-2] <= 0:
+        return {}
+    if int(px.max()) < SPECIAL_PIXEL_MIN:
+        return {}
+    flagged = px[px >= SPECIAL_PIXEL_MIN]
+    bins = np.bincount(
+        flagged - np.uint16(SPECIAL_PIXEL_MIN),
+        minlength=65536 - SPECIAL_PIXEL_MIN,
+    )
+    result: dict[SpecialPixel, int] = {}
+    for tag in SpecialPixel:
+        count = int(bins[int(tag) - SPECIAL_PIXEL_MIN])
+        if count:
+            result[tag] = count
+    return result
