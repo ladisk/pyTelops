@@ -118,9 +118,11 @@ def _usb_device_of(iface_dir, sysfs_root):
     return None
 
 
-def check_adapters(sysfs_root="/sys", host_ipv4=_host_ipv4):
+def check_adapters(sysfs_root="/sys", host_ipv4=None):
     if not _is_linux():
         return [_chk("adapters", "skip", "Linux only")]
+    if host_ipv4 is None:
+        host_ipv4 = _host_ipv4
     net = Path(sysfs_root) / "class" / "net"
     addrs = host_ipv4()
     results = []
