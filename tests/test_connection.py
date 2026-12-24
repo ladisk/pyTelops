@@ -1,13 +1,22 @@
-from unittest.mock import MagicMock
+import json
+import socket
+import sys
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import numpy as np
+import psutil
 
 from pyTelops.connection import (
     ConnectionReport,
+    ProbeInfo,
     TrialResult,
+    _adapter_descriptions,
+    _host_interfaces,
     _is_usb_adapter,
     _link_local_warning,
     _rank_trials,
+    _read_nic_info,
     tune_connection,
 )
 from pyTelops.errors import DownloadStats
@@ -150,3 +159,182 @@ def test_tune_connection_sweeps_and_recommends():
     )
     assert report.recommended["bitrate_mbps"] == 1000
     assert len(report.sweep) == 2
+
+
+def test_connection_report_apply_sets_kwargs_on_cam():
+    cam = MagicMock()
+    report = ConnectionReport(
+        recommended={"packet_size": 4000, "bitrate_mbps": 700, "socket_buffer": 0}
+    )
+    returned = report.apply(cam)
+    assert returned == {"packet_size": 4000, "bitrate_mbps": 700, "socket_buffer": 0}
+    assert cam.recommended_download_kwargs == returned
+    assert cam.recommended_download_kwargs is not report.recommended
+
+
+def test_tune_connection_defaults_and_probe_exception():
+    cam = MagicMock()
+    cam._probe_max_packet_size.side_effect = RuntimeError("probe timeout")
+
+    def run(**kwargs):
+        cam.last_download_stats = DownloadStats(
+            n_frames=10,
+            n_incomplete=0,
+            throughput_mbps=500.0,
+            elapsed_s=0.1,
+            packet_size_used=kwargs["packet_size"],
+            bitrate_used=kwargs["bitrate_mbps"],
+        )
+        return np.zeros((10, 2, 2), np.uint16)
+
+    cam.buffer_download.side_effect = run
+    report = tune_connection(cam, test_frames=10)
+    # Probe failed -> ceiling defaults to 1500, default bitrates=[1000, 700, 500, 300]
+    assert report.probe.max_packet_size is None
+    assert len(report.sweep) == 4
+    assert {t.packet_size for t in report.sweep} == {1500}
+
+
+def test_tune_connection_nonzero_socket_buffer_warns_and_handles_download_errors():
+    cam = _mock_cam()
+    calls = {"n": 0}
+
+    def run(**kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise OSError("socket error")
+        if calls["n"] == 2:
+            cam.last_download_stats = None
+            return None
+        cam.last_download_stats = DownloadStats(
+            n_frames=10,
+            n_incomplete=0,
+            throughput_mbps=450.0,
+            elapsed_s=0.1,
+            packet_size_used=1500,
+            bitrate_used=300,
+        )
+        return np.zeros((10, 2, 2), np.uint16)
+
+    cam.buffer_download.side_effect = run
+    report = tune_connection(
+        cam,
+        candidate_packet_sizes=[1500],
+        candidate_bitrates=[1000, 700, 300],
+        socket_buffers=[1048576],
+        test_frames=10,
+    )
+    assert any("socket_buffers" in w for w in report.warnings)
+    assert any("trial ps=1500 br=1000 failed: socket error" in w for w in report.warnings)
+    assert len(report.sweep) == 1
+    assert report.recommended["bitrate_mbps"] == 300
+
+
+def test_tune_connection_read_nic_info_invoked(monkeypatch):
+    cam = _mock_cam()
+    called = []
+    monkeypatch.setattr(
+        "pyTelops.connection._read_nic_info",
+        lambda c, p, w: called.append((c, p, w)),
+    )
+    tune_connection(cam, probe_only=True, read_nic_info=True)
+    assert len(called) == 1
+
+
+def test_host_interfaces_exception_returns_empty(monkeypatch):
+    def boom():
+        raise RuntimeError("psutil failure")
+
+    monkeypatch.setattr(psutil, "net_if_addrs", boom)
+    assert _host_interfaces() == []
+
+
+def test_adapter_descriptions_non_windows(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert _adapter_descriptions() == {}
+
+
+def test_adapter_descriptions_windows_single_dict_and_error(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "win32")
+    payload = json.dumps(
+        {"Name": "Ethernet 7", "InterfaceDescription": "ASIX USB to Gigabit Ethernet"}
+    )
+    with patch("subprocess.run", return_value=SimpleNamespace(stdout=payload)):
+        assert _adapter_descriptions() == {"Ethernet 7": "ASIX USB to Gigabit Ethernet"}
+
+    with patch("subprocess.run", side_effect=OSError("no powershell")):
+        assert _adapter_descriptions() == {}
+
+
+class TestReadNicInfo:
+    def test_missing_psutil_warns(self, monkeypatch):
+        monkeypatch.setitem(sys.modules, "psutil", None)
+        probe = ProbeInfo()
+        warnings = []
+        _read_nic_info(MagicMock(), probe, warnings)
+        assert any("psutil is not installed" in w for w in warnings)
+
+    def test_matches_local_ip_and_warns_on_usb(self, monkeypatch):
+        cam = MagicMock(_local_ip="169.254.27.140")
+        probe = ProbeInfo()
+        warnings = []
+        monkeypatch.setattr(
+            psutil,
+            "net_if_addrs",
+            lambda: {
+                "Ethernet 7": [SimpleNamespace(family=socket.AF_INET, address="169.254.27.140")]
+            },
+        )
+        monkeypatch.setattr(
+            psutil,
+            "net_if_stats",
+            lambda: {"Ethernet 7": SimpleNamespace(isup=True, speed=1000)},
+        )
+        monkeypatch.setattr(
+            "pyTelops.connection._adapter_descriptions",
+            lambda: {"Ethernet 7": "ASIX USB to Gigabit Ethernet"},
+        )
+        _read_nic_info(cam, probe, warnings)
+        assert probe.adapter_name == "Ethernet 7"
+        assert probe.link_speed_mbps == 1000
+        assert probe.is_usb_adapter is True
+        assert any("issue #8" in w for w in warnings)
+
+    def test_fallback_to_first_up_nic_and_no_matching_nic(self, monkeypatch):
+        cam = MagicMock(_local_ip="")
+        probe = ProbeInfo()
+        warnings = []
+        monkeypatch.setattr(psutil, "net_if_addrs", lambda: {})
+        monkeypatch.setattr(
+            psutil,
+            "net_if_stats",
+            lambda: {
+                "DownNIC": SimpleNamespace(isup=False, speed=1000),
+                "Ethernet": SimpleNamespace(isup=True, speed=1000),
+            },
+        )
+        monkeypatch.setattr(
+            "pyTelops.connection._adapter_descriptions",
+            lambda: {"Ethernet": "Intel(R) I219-V"},
+        )
+        _read_nic_info(cam, probe, warnings)
+        assert probe.adapter_name == "Ethernet"
+        assert probe.is_usb_adapter is False
+        assert warnings == []
+
+        # No up NIC with speed -> returns without modifying probe
+        probe2 = ProbeInfo()
+        monkeypatch.setattr(
+            psutil,
+            "net_if_stats",
+            lambda: {"DownNIC": SimpleNamespace(isup=False, speed=0)},
+        )
+        _read_nic_info(cam, probe2, warnings)
+        assert probe2.adapter_name is None
+
+    def test_internal_exception_swallowed(self, monkeypatch):
+        probe = ProbeInfo()
+        warnings = []
+        monkeypatch.setattr(psutil, "net_if_stats", MagicMock(side_effect=RuntimeError("boom")))
+        _read_nic_info(MagicMock(), probe, warnings)
+        assert probe.adapter_name is None
